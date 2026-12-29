@@ -37,13 +37,13 @@ def main() -> None:
 
     if args.command == "password":
         if args.reset and secret.chosen:
-            raise SystemExit("密码由 docker-compose.yml 的 PASSWORD 指定，修改后请运行 docker compose up -d")
+            raise SystemExit("密码已在配置文件中指定，请修改其中的 PASSWORD 后重启服务")
         print(secret.reset() if args.reset else secret.password)
         return
 
     context, fingerprint = settings.tls()
     service = Service(settings, secret, ModelStore(Path(args.models)), Engine(fake=args.fake), fingerprint)
-    password = "docker-compose.yml 中的 PASSWORD" if secret.chosen else secret.password
+    password = "配置文件中的 PASSWORD" if secret.chosen else secret.password
     print(f"密码：{password}\n已启动。在客户端填写“服务器地址:端口”（默认 8443）和密码", flush=True)
     web.run_app(build_app(service), host=args.host, port=args.port, ssl_context=context, print=None)
 

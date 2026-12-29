@@ -56,6 +56,8 @@ def _write_private(path: Path, data: bytes) -> None:
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
     with os.fdopen(fd, "wb") as handle:
         handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())  # 防止断电后留下空文件
     if hasattr(os, "geteuid") and os.geteuid() == 0:
         # docker exec 以 root 运行，服务以普通用户运行
         owner = path.parent.stat()
@@ -88,11 +90,11 @@ class Secrets:
     def _refresh(self) -> None:
         try:
             stat = self._file.stat()
-        except FileNotFoundError:
+            if (stat.st_mtime_ns, stat.st_ino) != self._seen:
+                self._values = json.loads(self._file.read_text("utf-8"))
+                self._seen = (stat.st_mtime_ns, stat.st_ino)
+        except (FileNotFoundError, json.JSONDecodeError):  # 文件损坏时重新生成密码
             return
-        if (stat.st_mtime_ns, stat.st_ino) != self._seen:
-            self._values = json.loads(self._file.read_text("utf-8"))
-            self._seen = (stat.st_mtime_ns, stat.st_ino)
 
     def _replace(self, password: str, chosen: bool) -> None:
         self._values = {"password": password, "chosen": chosen, "key": secrets.token_urlsafe(32)}
@@ -126,7 +128,10 @@ class Settings:
         self.dir = Path(data_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self._file = self.dir / "settings.json"
-        saved = json.loads(self._file.read_text("utf-8")) if self._file.exists() else {}
+        try:
+            saved = json.loads(self._file.read_text("utf-8"))
+        except (FileNotFoundError, json.JSONDecodeError):
+            saved = {}
         self.model: str = saved.get("model", "")
         self.index: str = saved.get("index", "auto")
         self.params = {name: spec[0] for name, spec in PARAMS.items()}

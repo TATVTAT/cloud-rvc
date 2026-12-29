@@ -181,5 +181,5 @@ def test_password_command(server):
 
     visit(s, body)
     code, _, error = password("--reset", env={"PASSWORD": "my own password"})
-    assert code == 1 and "docker-compose.yml" in error
+    assert code == 1 and "PASSWORD" in error
     assert password(env={"PASSWORD": "short"})[0] == 1

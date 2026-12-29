@@ -21,6 +21,7 @@ jobs:
       - uses: Swatinem/rust-cache@2201cc584a476d1b508be977bbe4b7d1c7a52e9c # v2.9.3
         with:
           workspaces: clients
+      - run: shellcheck -S warning install.sh server/*.sh
       - run: pip install -e "./server[test]"
       - run: cargo fmt --check
         working-directory: clients

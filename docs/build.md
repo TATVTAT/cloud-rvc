@@ -1,12 +1,16 @@
 # 构建与发布
 
-## 服务端镜像
+## 服务端
 
 ```sh
+# 安装当前代码
+sudo bash install.sh
+# 构建镜像
 docker build -t cloud-rvc ./server
+# 修改 requirements.in 后更新 requirements.txt
+cd server && uv pip compile requirements.in -o requirements.txt --no-annotate \
+  --python-version 3.12 --python-platform x86_64-manylinux_2_28 --torch-backend cu128
 ```
-
-国内网络可加上 `--build-arg HF_ENDPOINT=https://hf-mirror.com`。
 
 ## Windows 客户端
 
@@ -40,4 +44,4 @@ cd ../server && python -m pytest
 
 ## 发布
 
-修改 `server/pyproject.toml`、`server/cloud_rvc/__init__.py` 和 `clients/Cargo.toml` 中的版本号，推送对应标签（如 `v0.0.1`）。GitHub Actions 会构建镜像和客户端，并创建 Release 草稿。
+修改 `install.sh`、`server/pyproject.toml`、`server/cloud_rvc/__init__.py` 和 `clients/Cargo.toml` 中的版本号，同时推送 `main` 和对应标签（如 `v0.0.1`）。GitHub Actions 会构建镜像和客户端，并创建 Release 草稿。

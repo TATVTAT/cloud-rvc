@@ -23,7 +23,38 @@
 
 ## 服务端
 
-需要 Linux、NVIDIA 显卡、Docker 和 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。
+需要 x86_64 Linux（Ubuntu 20.04、Debian 10 或更新）、GTX 16 / RTX 20 系列或更新的 NVIDIA 显卡、525.60 以上的驱动和 9 GB 硬盘空间。
+
+```sh
+curl -fsSL https://cdn.jsdelivr.net/gh/TATVTAT/cloud-rvc@main/install.sh | sudo bash
+```
+
+root 用户去掉 `sudo`。约下载 4 GB，中断后重新运行会接着装。装完会显示密码，默认端口 8443（TCP）。
+
+```sh
+cloud-rvc status            # 查看状态
+cloud-rvc start             # 启动，另有 stop 和 restart
+cloud-rvc logs -f           # 查看日志
+cloud-rvc password          # 查看密码，加 --reset 重新生成
+cloud-rvc update            # 更新
+cloud-rvc uninstall         # 卸载，保留密码和模型
+```
+
+端口和密码在 `/etc/cloud-rvc.conf` 里改，改完运行 `cloud-rvc restart`。模型放在 `/var/lib/cloud-rvc/models`。
+
+### AutoDL
+
+安装方法相同，每次开机后要运行一次 `cloud-rvc start`。
+
+个人用户的实例不能开放端口，需要在电脑上用 SSH 转发。端口和地址换成控制台里“登录指令”的内容，运行后保持窗口打开，客户端的服务器地址填 `127.0.0.1`：
+
+```sh
+ssh -N -L 8443:127.0.0.1:8443 -p 12345 root@connect.example.seetacloud.com
+```
+
+### Docker
+
+需要 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。
 
 ```sh
 mkdir cloud-rvc && cd cloud-rvc
@@ -32,16 +63,16 @@ docker compose up -d
 docker compose logs
 ```
 
-默认端口 8443（TCP）。首次启动会生成密码，打印在日志里。端口和密码在 `docker-compose.yml` 里改，模型放在 `models` 文件夹。
+首次启动会生成密码，打印在日志里。
 
 ```sh
-# 查看密码
+# 查看密码，加 --reset 重新生成
 docker compose exec cloud-rvc password
-# 重新生成密码
-docker compose exec cloud-rvc password --reset
 # 更新
 docker compose pull && docker compose up -d
 ```
+
+端口和密码在 `docker-compose.yml` 里改，改完运行 `docker compose up -d`。模型放在 `models` 文件夹。
 
 ## Windows
 

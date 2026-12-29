@@ -469,7 +469,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-rvc"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "cloud-rvc-core",
  "rfd",
@@ -484,7 +484,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-rvc-core"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "futures-util",
  "hmac",
@@ -505,7 +505,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-rvcd"
-version = "0.0.1"
+version = "0.0.2"
 dependencies = [
  "base64 0.22.1",
  "cloud-rvc-core",

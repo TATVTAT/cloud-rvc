@@ -58,6 +58,13 @@ def test_password(tmp_path):
         Secrets(tmp_path, "short")
 
 
+def test_damaged_files(tmp_path):
+    (tmp_path / "secrets.json").write_bytes(b"")
+    (tmp_path / "settings.json").write_bytes(b"{")
+    assert len(Secrets(tmp_path).password) == 14
+    assert Settings(tmp_path).model == ""
+
+
 def test_model_matching(tmp_path):
     store = ModelStore(tmp_path)
     for name in ("alice.pth", "bob.pth", "added_IVF1_Flat_alice_v2.index", "trained_alice.index",
