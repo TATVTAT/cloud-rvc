@@ -1,0 +1,178 @@
+"""数据目录中的密码、证书和变声参数。"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hmac
+import json
+import os
+import secrets
+import ssl
+from pathlib import Path
+
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+
+from .login import LETTERS
+
+# 名称: (默认值, 最小值, 最大值, 类型)
+PARAMS = {
+    "pitch": (0.0, -24.0, 24.0, float),
+    "formant": (0.0, -5.0, 5.0, float),
+    "index_rate": (0.0, 0.0, 1.0, float),
+    "rms_mix": (0.5, 0.0, 1.0, float),
+    "threshold": (-60.0, -60.0, 0.0, float),
+    "block_ms": (240, 100, 1000, int),
+    "crossfade_ms": (50, 20, 150, int),
+    "extra_ms": (2000, 500, 5000, int),
+}
+# 修改后需要重新加载模型
+RELOAD_PARAMS = {"block_ms", "crossfade_ms", "extra_ms"}
+
+
+def validate_params(values: dict) -> dict:
+    if not isinstance(values, dict):
+        raise ValueError("参数格式不正确")
+    out = {}
+    for name, value in values.items():
+        if name not in PARAMS:
+            raise ValueError(f"未知参数：{name}")
+        _, low, high, kind = PARAMS[name]
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} 必须是数字")
+        if not low <= value <= high:  # NaN 也会被拒绝
+            raise ValueError(f"{name} 必须在 {low} 到 {high} 之间")
+        value = kind(value)
+        if name == "block_ms":
+            value = round(value / 20) * 20  # 取整到 20 ms 一包
+        out[name] = value
+    return out
+
+
+def _write_private(path: Path, data: bytes) -> None:
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_BINARY", 0), 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+    if hasattr(os, "geteuid") and os.geteuid() == 0:
+        # docker exec 以 root 运行，服务以普通用户运行
+        owner = path.parent.stat()
+        os.chown(tmp, owner.st_uid, owner.st_gid)
+    os.replace(tmp, path)
+
+
+def _new_password() -> str:
+    return "-".join("".join(secrets.choice(LETTERS) for _ in range(4)) for _ in range(3))
+
+
+class Secrets:
+    """密码，以及登录后代替密码使用的密钥。改密码时会换新密钥，所有客户端需重新登录。"""
+
+    MINIMUM = 8
+
+    def __init__(self, data_dir: Path, chosen: str = ""):
+        self._file = Path(data_dir) / "secrets.json"
+        self._seen = None
+        self._values: dict = {}
+        chosen = chosen.strip()
+        if chosen and len(chosen) < self.MINIMUM:
+            raise ValueError(f"PASSWORD 至少需要 {self.MINIMUM} 位")
+        self._refresh()
+        if chosen and self._values.get("password") != chosen:
+            self._replace(chosen, True)
+        elif not chosen and (not self._values or self._values["chosen"]):
+            self.reset()
+
+    def _refresh(self) -> None:
+        try:
+            stat = self._file.stat()
+        except FileNotFoundError:
+            return
+        if (stat.st_mtime_ns, stat.st_ino) != self._seen:
+            self._values = json.loads(self._file.read_text("utf-8"))
+            self._seen = (stat.st_mtime_ns, stat.st_ino)
+
+    def _replace(self, password: str, chosen: bool) -> None:
+        self._values = {"password": password, "chosen": chosen, "key": secrets.token_urlsafe(32)}
+        _write_private(self._file, json.dumps(self._values, ensure_ascii=False).encode())
+        self._seen = None
+
+    def reset(self) -> str:
+        self._replace(_new_password(), False)
+        return self.password
+
+    @property
+    def password(self) -> str:
+        self._refresh()
+        return self._values["password"]
+
+    @property
+    def chosen(self) -> bool:
+        return self._values["chosen"]
+
+    @property
+    def key(self) -> str:
+        self._refresh()
+        return self._values["key"]
+
+    def check_key(self, key: str) -> bool:
+        return hmac.compare_digest(key.encode(), self.key.encode())
+
+
+class Settings:
+    def __init__(self, data_dir: Path):
+        self.dir = Path(data_dir)
+        self.dir.mkdir(parents=True, exist_ok=True)
+        self._file = self.dir / "settings.json"
+        saved = json.loads(self._file.read_text("utf-8")) if self._file.exists() else {}
+        self.model: str = saved.get("model", "")
+        self.index: str = saved.get("index", "auto")
+        self.params = {name: spec[0] for name, spec in PARAMS.items()}
+        for name, value in saved.get("params", {}).items():
+            try:
+                self.params.update(validate_params({name: value}))
+            except ValueError:
+                pass
+        self.save()
+
+    def save(self) -> None:
+        body = {"model": self.model, "index": self.index, "params": self.params}
+        _write_private(self._file, json.dumps(body, ensure_ascii=False, indent=2).encode())
+
+    def tls(self) -> tuple[ssl.SSLContext, str]:
+        cert, key = self.dir / "cert.pem", self.dir / "key.pem"
+        if not (cert.exists() and key.exists()):
+            self._create_certificate(cert, key)
+        fingerprint = x509.load_pem_x509_certificate(cert.read_bytes()).fingerprint(hashes.SHA256()).hex()
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_cert_chain(cert, key)
+        return context, fingerprint
+
+    @staticmethod
+    def _create_certificate(cert_path: Path, key_path: Path) -> None:
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "cloud-rvc")])
+        now = dt.datetime.now(dt.timezone.utc)
+        cert = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - dt.timedelta(days=1))
+            .not_valid_after(now + dt.timedelta(days=3650))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("cloud-rvc")]), False)
+            .sign(key, hashes.SHA256())
+        )
+        _write_private(
+            key_path,
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            ),
+        )
+        _write_private(cert_path, cert.public_bytes(serialization.Encoding.PEM))

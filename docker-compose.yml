@@ -1,0 +1,23 @@
+services:
+  cloud-rvc:
+    image: ghcr.io/tatvtat/cloud-rvc:latest
+    # build: ./server
+    restart: unless-stopped
+    ports:
+      - "8443:8443"
+    environment:
+      PASSWORD: "" # 至少 8 位，留空自动生成。含 $ 时写成 $$
+    volumes:
+      - ./models:/models
+      - data:/data
+    security_opt: ["no-new-privileges:true"]
+    logging:
+      options: { max-size: "10m", max-file: "3" }
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - { driver: nvidia, count: 1, capabilities: [gpu] }
+
+volumes:
+  data:

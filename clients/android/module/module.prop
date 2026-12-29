@@ -1,0 +1,6 @@
+id=cloud_rvc
+name=cloud-rvc
+version=@VERSION@
+versionCode=@CODE@
+author=TATVTAT
+description=RVC 实时变声麦克风，需连接 cloud-rvc 服务端
