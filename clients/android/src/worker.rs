@@ -1,9 +1,10 @@
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cloud_rvc_core::{login, Client, Error, Server, Settings, Snapshot, Uploads};
+use cloud_rvc_core::{login, Client, Error, Params, Server, Settings, Snapshot, Uploads};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -13,13 +14,13 @@ use crate::{control, data_dir};
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Config {
-    /// 包含服务器密钥，目录仅 root 可读。
+    /// 包含服务器密钥和 SSH 密码，目录仅 root 可读。
     server: Option<Server>,
     apps: Vec<String>,
     settings: Settings,
 }
 
-/// 界面可修改的设置，不含服务器密钥。
+/// 界面可修改的设置，不含登录信息。
 #[derive(Deserialize)]
 struct Choices {
     apps: Vec<String>,
@@ -110,17 +111,14 @@ fn watch(
         if count.load(Relaxed) != mine {
             return;
         }
-        let (server, converting) = {
-            let worker = lock(&asking);
-            (worker.config.server.clone(), worker.converting)
-        };
+        let address = || lock(&asking).config.server.as_ref().map(Server::address);
+        let asked = address();
         // 变声时由音频连接反映服务器状态。
-        let Some(server) = server.filter(|_| !converting && !sending.status().active) else {
+        if asked.is_none() || lock(&asking).converting || sending.status().active {
             continue;
-        };
-        let answer = server.state().unwrap_or_else(|e| json!({ "error": e }));
-        let current = lock(&asking).config.server.as_ref() == Some(&server);
-        if current && answers.send(answer).is_err() {
+        }
+        let answer = with_server(&asking, Server::state).unwrap_or_else(|e| json!({ "error": e }));
+        if asked == address() && answers.send(answer).is_err() {
             return;
         }
     });
@@ -138,6 +136,25 @@ fn watch(
     let _ = watches.compare_exchange(mine, mine + 1, Relaxed, Relaxed);
 }
 
+/// 请求服务器，登录信息更新后保存。
+fn with_server<T>(
+    worker: &Mutex<Worker>,
+    work: impl FnOnce(&mut Server) -> Result<T, Error>,
+) -> Result<T, Error> {
+    let saved = lock(worker).config.server.clone();
+    let mut server = saved
+        .clone()
+        .ok_or_else(|| Error::relogin("请先连接服务器"))?;
+    let result = work(&mut server);
+    let mut worker = lock(worker);
+    // 期间可能已更换服务器。
+    if worker.config.server == saved && saved.as_ref() != Some(&server) {
+        worker.config.server = Some(server);
+        save("config.json", &worker.config)?;
+    }
+    result
+}
+
 /// 需要访问网络的请求，不能占用 worker 的锁。
 fn online(
     worker: &Mutex<Worker>,
@@ -145,24 +162,25 @@ fn online(
     request: &Value,
 ) -> Option<Result<Value, Error>> {
     let text = |name: &str| request[name].as_str().unwrap_or("").to_string();
-    let server = || {
-        let server = lock(worker).config.server.clone();
-        server.ok_or(Error {
-            message: "请先连接服务器".into(),
-            relogin: true,
-            password: false,
-        })
-    };
+    let done = |_| json!(null);
     Some(match request["cmd"].as_str().unwrap_or("") {
-        "login" => login(&text("address"), &text("password"))
-            .and_then(|server| Ok(lock(worker).set_server(server)?))
-            .map(|_| json!(null)),
-        "server_state" => server().and_then(|s| s.state()),
-        "delete_file" => server()
-            .and_then(|s| s.delete(&text("name")))
-            .map(|_| json!(null)),
+        "login" => {
+            let known = lock(worker).config.server.clone();
+            serde_json::from_value(request["form"].clone())
+                .map_err(|e| Error::from(e.to_string()))
+                .and_then(|form| login(&form, known.as_ref()))
+                .and_then(|server| Ok(lock(worker).set_server(server)?))
+                .map(done)
+        }
+        "server_state" => with_server(worker, Server::state),
+        "delete_file" => with_server(worker, |s| s.delete(&text("name"))).map(done),
+        "service" => with_server(worker, |s| s.service(&text("action"))).map(done),
+        "reset" => {
+            uploads.cancel();
+            lock(worker).reset().map(done).map_err(Error::from)
+        }
         "downloads" => Ok(json!(downloads())),
-        "upload" => server().and_then(|server| {
+        "upload" => with_server(worker, |s| Ok(s.clone())).and_then(|server| {
             let wanted = request["files"].as_array().cloned().unwrap_or_default();
             // 只能上传列表中的文件。
             let files: Vec<PathBuf> = downloads()
@@ -236,9 +254,11 @@ impl Worker {
     fn handle(&mut self, request: Value) -> Result<Value, String> {
         match request["cmd"].as_str().unwrap_or("") {
             "get_config" => Ok(json!({
+                "way": self.config.server.as_ref().map_or("password", Server::way),
                 "address": self.config.server.as_ref().map(Server::address),
                 "apps": self.config.apps,
                 "settings": self.config.settings,
+                "defaults": Params::default(),
                 "version": env!("CARGO_PKG_VERSION"),
             })),
             "set_config" => {
@@ -375,6 +395,26 @@ impl Worker {
         self.release();
     }
 
+    /// 清除登录信息、设置和日志，应用恢复真实麦克风。
+    fn reset(&mut self) -> Result<(), String> {
+        if self.converting {
+            return Err("变声中不可清除数据".into());
+        }
+        self.stop();
+        self.release();
+        self.config = Config::default();
+        for name in ["config.json", "log.old.txt"] {
+            match std::fs::remove_file(data_dir().join(name)) {
+                Err(e) if e.kind() != ErrorKind::NotFound => {
+                    return Err(format!("无法清除数据：{e}"))
+                }
+                _ => {}
+            }
+        }
+        // 日志正在使用，只清空内容。
+        std::fs::write(data_dir().join("log.txt"), "").map_err(|e| format!("无法清除日志：{e}"))
+    }
+
     /// 先启动新进程再结束旧进程，中间不会恢复真实麦克风。
     fn hold(&mut self) -> Result<(), String> {
         let apps = self.config.apps.clone();
@@ -449,7 +489,7 @@ impl Worker {
                             let _ = java(0, &["mute", "on"]).status();
                         }
                         self.lost = Some(format!(
-                            "麦克风替换失效，已尝试关闭系统麦克风（{e}）。点“退出”恢复"
+                            "麦克风替换失效，已尝试关闭系统麦克风（{e}）。点击“退出”可恢复"
                         ));
                         return;
                     }

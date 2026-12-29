@@ -60,7 +60,7 @@ pub fn ctl(request: &str) {
 }
 
 pub fn watch() {
-    match send(br#"{"cmd":"watch"}"#) {
+    match send(br#"{"cmd":"watch"}"#, 20) {
         Ok(stream) => BufReader::new(stream)
             .lines()
             .map_while(Result::ok)
@@ -74,7 +74,9 @@ pub fn watch() {
 
 fn ask(request: &[u8]) -> Result<String, String> {
     let mut answer = String::new();
-    BufReader::new(send(request)?)
+    // 启动服务最多需要一分多钟，其他请求在 30 秒内完成。
+    let slow = serde_json::from_slice::<Value>(request).is_ok_and(|r| r["cmd"] == "service");
+    BufReader::new(send(request, if slow { 120 } else { 40 })?)
         .read_line(&mut answer)
         .map_err(|e| format!("后台程序没有响应：{e}"))?;
     if answer.is_empty() {
@@ -84,8 +86,8 @@ fn ask(request: &[u8]) -> Result<String, String> {
     }
 }
 
-/// 发送请求，后台程序未运行时先启动。
-fn send(request: &[u8]) -> Result<socket::Stream, String> {
+/// 发送请求，后台程序未运行时先启动。`wait` 是等待应答的秒数。
+fn send(request: &[u8], wait: u64) -> Result<socket::Stream, String> {
     let mut stream = match socket::connect() {
         Ok(stream) => stream,
         Err(_) => {
@@ -109,7 +111,7 @@ fn send(request: &[u8]) -> Result<socket::Stream, String> {
         }
     };
     stream
-        .set_read_timeout(Some(Duration::from_secs(20)))
+        .set_read_timeout(Some(Duration::from_secs(wait)))
         .and_then(|_| stream.write_all(request))
         .and_then(|_| stream.write_all(b"\n"))
         .map_err(|e| format!("后台程序没有响应：{e}"))?;

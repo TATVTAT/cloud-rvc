@@ -10,7 +10,7 @@ use windows::Win32::Security::Cryptography::{
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
-    /// 包含服务器密钥，文件按当前 Windows 用户加密。
+    /// 包含服务器密钥和 SSH 密码，文件按当前 Windows 用户加密。
     pub server: Option<Server>,
     /// 设备 ID，为空时使用系统默认设备。
     pub input: String,
@@ -74,6 +74,7 @@ mod tests {
                 port: 1,
                 key: "secret".into(),
                 pin: "00".into(),
+                ssh: None,
             }),
             ..Default::default()
         };

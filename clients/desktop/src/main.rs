@@ -3,11 +3,12 @@
 mod audio;
 mod config;
 
+use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use audio::{Audio, DeviceInfo};
-use cloud_rvc_core::{Client, Error, Server, Settings, Snapshot, Uploads};
+use cloud_rvc_core::{Client, Error, Login, Params, Server, Settings, Snapshot, Uploads};
 use config::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,12 +35,23 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl App {
-    fn server(&self) -> Result<Server, Error> {
-        lock(&self.config).server.clone().ok_or(Error {
-            message: "请先连接服务器".into(),
-            relogin: true,
-            password: false,
-        })
+    /// 请求服务器，登录信息更新后保存。
+    fn with_server<T>(
+        &self,
+        work: impl FnOnce(&mut Server) -> Result<T, Error>,
+    ) -> Result<T, Error> {
+        let saved = lock(&self.config).server.clone();
+        let mut server = saved
+            .clone()
+            .ok_or_else(|| Error::relogin("请先连接服务器"))?;
+        let result = work(&mut server);
+        let mut config = lock(&self.config);
+        // 期间可能已更换服务器。
+        if config.server == saved && saved.as_ref() != Some(&server) {
+            config.server = Some(server);
+            config.save(&self.path)?;
+        }
+        result
     }
 }
 
@@ -49,7 +61,7 @@ struct Devices {
     outputs: Vec<DeviceInfo>,
 }
 
-/// 界面可修改的设置，不含服务器密钥。
+/// 界面可修改的设置，不含登录信息。
 #[derive(Deserialize)]
 struct Choices {
     input: String,
@@ -60,8 +72,15 @@ struct Choices {
 #[tauri::command]
 fn get_config(app: State<App>) -> Value {
     let c = lock(&app.config);
-    json!({ "address": c.server.as_ref().map(Server::address), "input": c.input, "output": c.output,
-            "settings": c.settings, "version": env!("CARGO_PKG_VERSION") })
+    json!({
+        "way": c.server.as_ref().map_or("password", Server::way),
+        "address": c.server.as_ref().map(Server::address),
+        "input": c.input,
+        "output": c.output,
+        "settings": c.settings,
+        "defaults": Params::default(),
+        "version": env!("CARGO_PKG_VERSION"),
+    })
 }
 
 #[tauri::command(async)]
@@ -97,8 +116,9 @@ fn set_config(app: State<App>, config: Choices) -> Result<(), String> {
 }
 
 #[tauri::command(async)]
-fn login(app: State<App>, address: String, password: String) -> Result<(), Error> {
-    let server = cloud_rvc_core::login(&address, &password)?;
+fn login(app: State<App>, form: Login) -> Result<(), Error> {
+    let known = lock(&app.config).server.clone();
+    let server = cloud_rvc_core::login(&form, known.as_ref())?;
     stop(app.clone());
     let mut config = lock(&app.config);
     config.server = Some(server);
@@ -107,18 +127,40 @@ fn login(app: State<App>, address: String, password: String) -> Result<(), Error
 
 #[tauri::command(async)]
 fn server_state(app: State<App>) -> Result<Value, Error> {
-    app.server()?.state()
+    app.with_server(Server::state)
 }
 
 #[tauri::command(async)]
 fn delete_file(app: State<App>, name: String) -> Result<(), Error> {
-    app.server()?.delete(&name)
+    app.with_server(|server| server.delete(&name))
+}
+
+/// 启动、停止或重启服务。
+#[tauri::command(async)]
+fn service(app: State<App>, action: String) -> Result<(), Error> {
+    app.with_server(|server| server.service(&action))
+}
+
+/// 清除登录信息和所有设置。
+#[tauri::command(async)]
+fn reset(app: State<App>) -> Result<(), String> {
+    if lock(&app.running).is_some() {
+        return Err("变声中不可清除数据".into());
+    }
+    app.uploads.cancel();
+    *lock(&app.fatal) = None;
+    let mut config = lock(&app.config);
+    *config = Config::default();
+    match std::fs::remove_file(&app.path) {
+        Err(e) if e.kind() != ErrorKind::NotFound => Err(format!("无法清除数据：{e}")),
+        _ => Ok(()),
+    }
 }
 
 /// 取消选择文件时返回 false。
 #[tauri::command(async)]
 fn upload(app: State<App>, window: WebviewWindow) -> Result<bool, Error> {
-    let server = app.server()?;
+    let server = app.with_server(|server| Ok(server.clone()))?;
     let files = rfd::FileDialog::new()
         .set_parent(&window)
         .add_filter("RVC (*.pth, *.index)", &["pth", "index"])
@@ -135,7 +177,7 @@ fn upload_cancel(app: State<App>) {
 
 #[tauri::command(async)]
 fn start(app: State<App>) -> Result<(), Error> {
-    let server = app.server()?;
+    let server = app.with_server(|server| Ok(server.clone()))?;
     let config = lock(&app.config).clone();
     let mut running = lock(&app.running);
     *running = None;
@@ -203,6 +245,8 @@ fn main() {
             login,
             server_state,
             delete_file,
+            service,
+            reset,
             upload,
             upload_cancel,
             start,

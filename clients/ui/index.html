@@ -41,10 +41,26 @@
 <main id="page-connect">
   <form id="connect-form" novalidate>
     <h1>连接服务器</h1>
+    <div id="ways" role="radiogroup" aria-label="登录方式">
+      <label><input type="radio" name="way" value="password" checked>密码登录</label>
+      <label><input type="radio" name="way" value="ssh">SSH 登录</label>
+    </div>
     <div class="field">
       <label for="address">地址</label>
       <input type="text" id="address" placeholder="IP 或域名，默认端口 8443" autocapitalize="off" autocomplete="off" spellcheck="false" inputmode="url" aria-describedby="address-help">
       <p id="address-help" role="alert"></p>
+    </div>
+    <div id="account" hidden>
+      <div class="field">
+        <label for="port">端口</label>
+        <input type="text" id="port" autocomplete="off" inputmode="numeric" aria-describedby="port-help">
+        <p id="port-help" role="alert"></p>
+      </div>
+      <div class="field">
+        <label for="user">用户名</label>
+        <input type="text" id="user" autocapitalize="off" autocomplete="off" spellcheck="false" aria-describedby="user-help">
+        <p id="user-help" role="alert"></p>
+      </div>
     </div>
     <div class="field">
       <label for="password">密码</label>
@@ -93,11 +109,18 @@
   <section class="side">
     <div class="head"><h2>服务端</h2></div>
     <dl class="facts">
+      <dt>登录方式</dt><dd id="f-way"></dd>
       <dt>地址</dt><dd id="f-address"></dd>
+      <dt data-ssh>服务</dt><dd id="f-service" data-ssh></dd>
       <dt>显卡</dt><dd id="f-gpu"></dd>
       <dt>服务端版本</dt><dd id="f-server"></dd>
       <dt>客户端版本</dt><dd id="f-client"></dd>
     </dl>
+    <div id="service" data-ssh>
+      <button type="button" class="btn" data-variant="outline" id="service-restart">重启服务</button>
+      <button type="button" class="btn" data-variant="outline" id="service-stop">停止服务</button>
+      <p class="hint" id="service-hint">变声中不可操作</p>
+    </div>
     <button type="button" class="btn" data-variant="outline" id="switch">更换服务器</button>
   </section>
   <div class="body">
@@ -109,6 +132,14 @@
     <section>
       <div class="head"><h2>错误日志</h2><button type="button" class="btn" data-variant="outline" data-size="sm" id="export" data-only="android">导出日志</button></div>
       <ul id="errors"></ul>
+    </section>
+    <section>
+      <div class="head"><h2>重置</h2></div>
+      <div class="buttons">
+        <button type="button" class="btn" data-variant="outline" id="defaults">恢复默认设置</button>
+        <button type="button" class="btn" data-variant="outline" id="erase">清除所有数据</button>
+      </div>
+      <p class="hint" id="erase-hint">变声中不可清除数据</p>
     </section>
   </div>
 </main>

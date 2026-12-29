@@ -41,7 +41,7 @@ const shell = (command, read) => new Promise((resolve, reject) => {
   };
   window.ksu.spawn(command, "[]", "{}", name);
 });
-/** 失败时抛出字符串，或 { message, relogin, password }。 */
+/** 失败时抛出字符串，或 { message, field, relogin, stopped, changed }。 */
 async function invoke(cmd, more = {}) {
   if (windows) return window.__TAURI__.core.invoke(cmd, more);
   // 用 base64 传递，避免内容被当作命令执行
@@ -75,6 +75,8 @@ const SLIDERS = [
 ];
 // server：最近的服务端信息。online：null 表示尚未查询
 let page = "", server = null, online = null, now = {}, busy = false, running = false, managing = false;
+// offline：离线的原因。stopped：服务未运行，仅 SSH 登录时可知。failure：启动失败的原因
+let offline = "", stopped = false, failure = "";
 
 const calm = matchMedia("(prefers-reduced-motion: reduce)");
 /** 播放一次动画，再次调用时替换上一次。 */
@@ -158,6 +160,42 @@ function select(id, list, value, change) {
   root.addEventListener("change", (event) => event.detail && change(root.value.slice(1)));
   $(id).replaceChildren(root);
 }
+/** 按住滑块左右拖才改变数值。点击和划过轨道无效，上下滑动时交给页面滚动。 */
+function makeGrip(slider) {
+  const grip = make("i", "", { className: "grip" }), [min, max] = [Number(slider.min), Number(slider.max)];
+  let hold = null;
+  const release = (keep) => {
+    const { dragging, value } = hold ?? {};
+    hold = null;
+    grip.classList.remove("held");
+    if (!dragging) return;
+    if (!keep) slider.value = value;
+    slider.onchange();
+  };
+  grip.onpointerdown = (event) => {
+    if (event.button || !event.isPrimary) return;
+    grip.setPointerCapture(event.pointerId);
+    hold = { x: event.clientX, y: event.clientY, value: slider.value, dragging: false };
+  };
+  grip.onpointermove = (event) => {
+    if (!hold) return;
+    if (!hold.dragging) {
+      const x = event.clientX - hold.x, y = event.clientY - hold.y, slop = event.pointerType === "mouse" ? 2 : 6;
+      if (Math.hypot(x, y) < slop) return;
+      if (Math.abs(y) >= Math.abs(x)) { hold = null; return; }
+      hold.dragging = true;
+      hold.x += Math.sign(x) * slop;
+      grip.classList.add("held");
+    }
+    const before = slider.value;
+    slider.value = Number(hold.value) + (event.clientX - hold.x) / (slider.clientWidth - THUMB) * (max - min);
+    if (slider.value !== before) slider.oninput();
+  };
+  grip.onpointerup = () => release(true);
+  grip.onpointercancel = () => release(false); // 手势被系统接管，恢复原值
+  return grip;
+}
+const THUMB = 12, refill = []; // 滑块宽度；refill：按当前设置刷新各滑块
 function buildSliders() { for (const [group, name, title, min, max, step, digits, scale] of SLIDERS) {
   const value = config.settings.params[name] / scale;
   const row = make("div", "", { className: "slider" }), label = make("span", title);
@@ -165,11 +203,18 @@ function buildSliders() { for (const [group, name, title, min, max, step, digits
   const number = make("input", "", { type: "number", min, max, step, value: value.toFixed(digits) });
   for (const input of [slider, number]) input.setAttribute("aria-label", title);
   const origin = min < 0 && max > 0 ? 0 : min;
-  const fill = () => { // 滑块宽 12px
-    const at = (v) => { const part = (v - min) / (max - min); return `calc(${part * 100}% + ${6 - part * 12}px)`; };
-    slider.style.setProperty("--from", origin === min ? "0px" : at(Math.min(slider.value, origin)));
-    slider.style.setProperty("--to", at(Math.max(slider.value, origin)));
+  const rail = make("div", "", { className: "rail" });
+  const fill = () => {
+    const at = (v) => { const part = (v - min) / (max - min); return `calc(${part * 100}% + ${THUMB * (0.5 - part)}px)`; };
+    rail.style.setProperty("--from", origin === min ? "0px" : at(Math.min(slider.value, origin)));
+    rail.style.setProperty("--to", at(Math.max(slider.value, origin)));
+    rail.style.setProperty("--at", at(slider.value));
   };
+  refill.push(() => {
+    slider.value = config.settings.params[name] / scale;
+    number.value = Number(slider.value).toFixed(digits);
+    fill();
+  });
   fill();
   const use = () => {
     number.value = Number(slider.value).toFixed(digits);
@@ -184,7 +229,9 @@ function buildSliders() { for (const [group, name, title, min, max, step, digits
     use();
     save();
   };
-  row.append(label, number, slider);
+  number.addEventListener("wheel", () => number.blur(), { passive: true }); // 滚动页面时不改数值
+  rail.append(slider, makeGrip(slider));
+  row.append(label, number, rail);
   $(group).append(row);
 } }
 
@@ -205,7 +252,7 @@ function render() {
   put($("s-rtt"), live ? ms(s.rtt_ms) : "–");
   put($("s-infer"), live ? ms(s.infer_ms) : "–");
   put($("s-gaps"), live ? `${s.underruns} 次` : "–");
-  const label = $("toggle").querySelector("span"), name = running ? "停止音频转换" : "开始音频转换";
+  const label = $("toggle").querySelector("span"), name = running ? "停止音频转换" : stopped ? "启动服务" : "开始音频转换";
   if (label.textContent !== name) {
     label.textContent = name;
     $("toggle-icon").setAttribute("href", running ? "#i-stop" : "#i-play");
@@ -215,8 +262,11 @@ function render() {
   if ($("quit")) $("quit").hidden = !now.holding;
   bottom.hidden = windows || (page === "connect" && !now.holding);
   $("busy-hint").hidden = !(running && managing);
+  $("erase").disabled = running || busy || uploading;
+  $("erase-hint").hidden = !running;
   $("upload").disabled = running || uploading || !online;
   if (managing) for (const b of document.querySelectorAll("#files button")) b.disabled = running || uploading || !online;
+  serviceState();
   if (busy) return;
   const muted = windows ? "" : "麦克风：静音", open = windows ? "" : "麦克风：原声";
   if (now.silent) return say("bad", "后台程序没有响应", now.silent);
@@ -233,7 +283,9 @@ function render() {
     return say("good", "正在变声", s.notice || s.model.replace(/\.pth$/, ""));
   }
   if (s?.fatal) return say("bad", now.holding ? "已停止，已静音" : "已停止", s.fatal);
-  if (online === false) return say("wait", "服务器离线", now.holding ? `重试中，${muted}` : "重试中");
+  if (stopped && failure) return say("bad", "启动失败", failure);
+  if (stopped) return say("wait", "服务未运行", now.holding ? muted : open);
+  if (online === false) return say("wait", "服务器离线", [offline, "重试中", ...(now.holding ? [muted] : [])].join("，"));
   if (server?.gpu === "") return say("bad", "显卡不可用", "未检测到 NVIDIA 显卡");
   if (now.holding) return say("wait", "已停止", muted);
   say("", "未开始", open);
@@ -334,6 +386,12 @@ function ask(title, text, yes, fn) {
   $("confirm").showModal();
 }
 
+/** 等待用户确认，取消时返回 false。 */
+const sure = (title, text, yes) => new Promise((done) => {
+  ask(title, text, yes, () => done(true));
+  $("confirm").addEventListener("close", () => setTimeout(done, 0, false), { once: true });
+});
+
 /** 用于开始、停止等按钮：执行期间不能重复点击。 */
 const change = (text, fn) => act(async () => {
   busy = $("toggle").disabled = true;
@@ -352,9 +410,8 @@ const change = (text, fn) => act(async () => {
 function askLogin(error) {
   if (!error?.relogin) return false;
   online = false;
-  $("address").value = config?.address ?? "";
+  fillStored();
   $("connect-cancel").hidden = true;
-  mark("address");
   mark("password", error.message);
   if (page !== "connect") show("connect");
   return true;
@@ -366,7 +423,77 @@ function mark(field, text = "") {
   $(field).closest(".field").classList.toggle("wrong", Boolean(text));
   $(field).setAttribute("aria-invalid", Boolean(text));
 }
-for (const field of ["address", "password"]) { mark(field); $(field).addEventListener("input", () => mark(field)); }
+const WAYS = {
+  password: { title: "密码登录", hint: "IP 或域名，默认端口 8443", password: "密码" },
+  ssh: { title: "SSH 登录", hint: "IP、域名或 ssh 指令", password: "SSH 密码" },
+};
+const BLANK = { address: "", port: "22", user: "root", password: "" };
+const FIELDS = Object.keys(BLANK);
+let way = "password";
+const typed = {};
+const read = () => Object.fromEntries(FIELDS.map((field) => [field, $(field).value.trim()]));
+function fill(values) {
+  for (const field in values) { $(field).value = values[field]; mark(field); }
+}
+fill(BLANK);
+for (const field of FIELDS) $(field).addEventListener("input", () => mark(field));
+/** 从 ssh 指令或 用户名@地址:端口 中取出各项，省略没有写的项。 */
+function split(text) {
+  const words = text.trim().replace(/^ssh\s+/, "").split(/\s+/), found = {};
+  let target = "";
+  while (words.length) {
+    // 需要参数的选项，参数紧跟在后面，或是下一个词
+    const word = words.shift(), [, flag, rest] = /^-\w*?([BbcDEeFIiJLlmOoPpQRSWw])(.*)/.exec(word) ?? [];
+    const value = flag && (rest || words.shift() || "");
+    if (flag === "p") found.port = value;
+    else if (flag === "l") found.user = value;
+    else if (!word.startsWith("-")) target ||= word;
+  }
+  const [, user, address, port] = /^(?:ssh:\/\/)?(?:(.+)@)?(\[.*\]|[^:]*:[^:]*:.*|[^:/]*)(?::(\d+))?/.exec(target);
+  return { ...(user && { user }), ...found, ...(port && { port }), address };
+}
+/** 地址框里是 ssh 指令，或带有用户名、端口时，拆分到各框。 */
+function tidy() {
+  const text = $("address").value.trim(), command = /^ssh\s/.test(text), found = split(text);
+  if (!found.address || way !== "ssh" && !command) return;
+  if (way !== "ssh") { $("address").value = ""; setWay("ssh"); }
+  fill({ ...(command && { port: BLANK.port, user: BLANK.user }), ...found });
+}
+/** 填入上次的登录信息，密码留空。 */
+function fillStored() {
+  setWay(config?.way ?? "password");
+  const address = config?.address ?? "";
+  fill({ ...BLANK, ...(way === "ssh" ? split(address) : { address }) });
+}
+/** 清空连接页。 */
+function forget() {
+  setWay("password");
+  typed.password = typed.ssh = undefined;
+  fill(BLANK);
+  $("connect-cancel").hidden = true;
+}
+/** 切换登录方式，两边填过的内容各自保留。 */
+function setWay(name) {
+  if (name === way) return;
+  typed[way] = read();
+  way = name;
+  fill(typed[way] ?? BLANK);
+  document.querySelector(`#ways [value=${way}]`).checked = true;
+  $("address").placeholder = WAYS[way].hint;
+  $("account").hidden = way !== "ssh";
+  if (way === "ssh") fadeIn($("account"), 0, -8);
+  const label = document.querySelector("label[for=password]");
+  label.textContent = WAYS[way].password;
+  fadeIn(label, 0, 0, 160);
+}
+for (const radio of document.querySelectorAll("#ways input")) radio.onchange = () => setWay(radio.value);
+$("address").addEventListener("change", tidy);
+$("address").addEventListener("input", (event) => {
+  // 输入法组字时不能改动内容，离开输入框时再拆分
+  if (event.isComposing || !/^\s*ssh\s.*@\S/.test($("address").value)) return;
+  tidy();
+  if ($("address").value.includes(".")) $("password").select(); // 粘贴了完整的指令
+});
 $("reveal").onclick = () => {
   const open = $("password").type === "password";
   $("password").type = open ? "text" : "password";
@@ -376,26 +503,42 @@ $("reveal").onclick = () => {
 $("connect-form").onsubmit = async (event) => {
   event.preventDefault();
   if ($("connect").disabled) return;
-  const address = $("address").value.trim(), password = $("password").value.trim();
-  mark("address", address ? "" : "请输入地址");
-  mark("password", password ? "" : "请输入密码");
-  if (!address || !password) return $(address ? "password" : "address").focus();
+  tidy();
+  const form = read(), port = Number(form.port);
+  const wrong = {
+    address: form.address ? "" : "请输入地址",
+    port: !form.port ? "请输入端口" : /^\d+$/.test(form.port) && port > 0 && port < 65536 ? "" : "端口不正确",
+    user: form.user ? "" : "请输入用户名",
+    password: form.password ? "" : `请输入${way === "ssh" ? " " : ""}${WAYS[way].password}`,
+  };
+  for (const field of FIELDS) mark(field, wrong[field]);
+  const first = FIELDS.find((field) => wrong[field]);
+  if (first) return $(first).select();
   $("connect").disabled = true;
   $("connect").setAttribute("aria-busy", true);
+  busy = true;
   try {
-    await invoke("login", { address, password });
-    config.address = (await invoke("get_config")).address;
+    const login = (trust) => invoke("login", { form: { ...form, way, port, trust } });
+    say("wait", "连接中", way === "ssh" ? "正在登录 SSH" : "正在登录");
+    try { await login(false); } catch (error) {
+      if (!error?.changed) throw error;
+      if (!await sure("服务器身份已变更", "如已重装系统或更换实例，可继续连接，否则请先核实", "继续连接")) return;
+      await login(true);
+    }
+    ({ address: config.address, way: config.way } = await invoke("get_config"));
+    if (way === "ssh") say("wait", "连接中", "正在连接服务");
     $("password").value = "";
     server = online = null;
+    [stopped, failure] = [false, ""];
     now = { ...now, converting: false, snapshot: null };
     running = false;
     await refresh();
     show("main");
   } catch (error) {
-    const field = error?.password ? "password" : "address";
+    const field = error?.field ?? "address";
     mark(field, words(error));
-    $(field).focus();
-  } finally { $("connect").disabled = false; $("connect").removeAttribute("aria-busy"); }
+    $(field).select(); // 直接输入即可替换
+  } finally { busy = false; $("connect").disabled = false; $("connect").removeAttribute("aria-busy"); render(); }
 };
 $("connect-cancel").onclick = () => { $("password").value = ""; show("main"); };
 
@@ -440,9 +583,15 @@ async function fold(slide = true) {
 }
 $("fold").onclick = () => { opened = $("fold").getAttribute("aria-expanded") !== "true"; fold(); };
 
-const refresh = async () => took(await invoke("server_state").catch((error) => ({ error })));
+/** 查询服务器状态。期间更换了服务器或清除了数据时，丢弃结果。 */
+const refresh = async () => {
+  const { address } = config, answer = await invoke("server_state").catch((error) => ({ error }));
+  if (address === config.address) took(answer);
+};
 function took(answer) {
   online = !answer.error;
+  offline = words(answer.error ?? "").split("，")[0];
+  stopped = Boolean(answer.error?.stopped);
   if (!answer.error) server = answer;
   else if (askLogin(answer.error)) return;
   load();
@@ -495,7 +644,9 @@ function load() {
     indexSelect(indexes);
   }
   fold(false);
-  put($("f-address"), config.address ?? "");
+  put($("f-way"), WAYS[config.way]?.title ?? "–");
+  const address = config.address ?? "", line = $("f-address"); // 过长时在 @ 和 . 之后换行
+  if (line.textContent !== address) line.replaceChildren(...address.split(/(?<=[@.])/).flatMap((part) => [part, make("wbr")]));
   put($("f-gpu"), !server ? "–" : server.gpu === "" ? "未检测到" : server.gpu ?? "检测中");
   put($("f-server"), server?.version ?? "–");
   put($("f-client"), config.version);
@@ -533,15 +684,53 @@ $("open-settings").onclick = async () => { await show("settings"); if (running |
 $("back").onclick = () => show("main");
 $("toggle").onclick = () => {
   if (running) return change("停止中", () => invoke("stop"))();
+  if (stopped) return service("start", "正在启动服务");
   if (server && !server.files.some((f) => f.name.endsWith(".pth"))) return toast("请上传模型");
   if (!config.settings.model) return toast("请选择 .pth文件");
   if (!windows && !config.apps.length) return toast("请选择应用");
   hush();
   change("启动中", async () => { await saveNow(); await invoke("start"); })();
 };
+/** SSH 登录时可用，变声中禁用。 */
+const service = (action, text) => change(text, async () => {
+  failure = "";
+  const error = await invoke("service", { action }).catch((error) => error);
+  await refresh();
+  if (!error || error.relogin) return;
+  if (!stopped) toast(words(error));
+  else if (action !== "stop") failure = words(error);
+})();
+function serviceState() {
+  for (const part of document.querySelectorAll("[data-ssh]")) part.hidden = config?.way !== "ssh";
+  put($("f-service"), online === null ? "–" : stopped ? "未运行" : online ? "运行中" : "无响应");
+  if (stopped) $("service").hidden = true; // 主按钮已是“启动服务”
+  $("service-hint").hidden = !running;
+  for (const button of document.querySelectorAll("#service button")) button.disabled = running || busy;
+}
+$("defaults").onclick = () => ask("恢复默认设置？", "常规设置和性能设置将恢复为默认值", "恢复", async () => {
+  Object.assign(config.settings.params, config.defaults);
+  for (const fn of refill) fn();
+  await saveNow();
+  toast("已恢复默认设置");
+});
+$("erase").onclick = () => ask("清除所有数据？",
+  windows ? "登录信息和所有设置将被清除，服务器上的模型不受影响"
+    : "登录信息、所选应用和所有设置将被清除，应用将收到原声，服务器上的模型不受影响", "清除", change("清除中", async () => {
+    clearTimeout(saving);
+    await invoke("reset");
+    config = await invoke("get_config");
+    for (const fn of refill) fn();
+    [server, online, stopped, failure, managing, opened] = [null, null, false, "", false, null];
+    forget();
+    load();
+    if (windows) await loadDevices(); else showAppNames();
+    show("connect");
+    toast("已清除");
+  }));
+$("service-restart").onclick = () => service("restart", "正在重启服务");
+$("service-stop").onclick = () => ask("停止服务？", "仅停止变声服务，不会关闭服务器", "停止", () => service("stop", "正在停止服务"));
 $("switch").onclick = () => {
-  $("address").value = config.address;
-  mark("address"); mark("password");
+  fillStored();
   $("connect-cancel").hidden = false;
   // 手机上停止后应用保持静音
   change("停止中", async () => { if (running) await invoke("stop"); show("connect"); })();
@@ -654,7 +843,7 @@ if (!windows) {
 
 async function start() {
   config = await invoke("get_config");
-  $("address").value = config.address ?? "";
+  fillStored();
   buildSliders();
   load();
   show(config.address ? "main" : "connect");

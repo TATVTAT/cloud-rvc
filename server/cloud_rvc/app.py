@@ -85,7 +85,7 @@ class Service:
             proc.kill()
             self.gpu = ""
         print(f"显卡：{self.gpu}" if self.gpu
-              else "显卡：未检测到，请检查 NVIDIA 驱动，使用 Docker 时还要检查 NVIDIA Container Toolkit", flush=True)
+              else "显卡：未检测到，请检查 NVIDIA 驱动，使用 Docker 时还需检查 NVIDIA Container Toolkit", flush=True)
 
     def status(self) -> dict:
         e = self.engine

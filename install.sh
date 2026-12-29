@@ -1,8 +1,8 @@
 #!/bin/bash
-# 安装或更新 cloud-rvc 服务端。中断后重新运行会接着装，不影响密码和模型。
+# 安装或更新 cloud-rvc 服务端。中断后重新运行可继续安装，不影响密码和模型。
 set -euo pipefail
 
-VERSION=0.0.2
+VERSION=0.0.3
 REPO=TATVTAT/cloud-rvc
 PYTHON=cpython-3.12.16%2B20261211-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
 PYTHON_SHA256=cd332a11067f6b347839bc5f88a350b0bc00437a1e1db7629d66e03a7d4fba56
@@ -20,9 +20,9 @@ at_least() { [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2" ]; }
 
 check_system() {
   [ "$(id -u)" = 0 ] || die "需要 root 权限，请改用 sudo bash 运行"
-  [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || die "只支持 x86_64 的 Linux"
+  [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || die "仅支持 x86_64 架构的 Linux"
   at_least "$(getconf GNU_LIBC_VERSION 2>/dev/null | cut -d ' ' -f 2)" 2.28 ||
-    die "系统版本太旧，需要 Ubuntu 20.04、Debian 10 或更新的版本"
+    die "系统版本过低，需要 Ubuntu 20.04、Debian 10 或更高版本"
   local tool
   for tool in curl tar flock setpriv setsid useradd; do
     command -v "$tool" > /dev/null || die "缺少 $tool 命令，请先安装"
@@ -32,10 +32,10 @@ check_system() {
 check_gpu() {
   local driver gpu
   driver=$(nvidia-smi --query-gpu=driver_version --format=csv,noheader 2>/dev/null | sed -n 1p) || driver=""
-  [ -n "$driver" ] || die "没有检测到 NVIDIA 显卡，请先装好驱动，确认 nvidia-smi 能看到显卡"
-  at_least "$driver" 525.60 || die "NVIDIA 驱动 $driver 太旧，请更新到 525.60 或更新的版本"
+  [ -n "$driver" ] || die "未检测到 NVIDIA 显卡，请安装驱动，并确认 nvidia-smi 可以正常运行"
+  at_least "$driver" 525.60 || die "NVIDIA 驱动版本 $driver 过低，请更新到 525.60 或更高版本"
   gpu=$(nvidia-smi --query-gpu=name,compute_cap --format=csv,noheader | sed -n 1p)
-  at_least "${gpu##*, }" 7.5 || die "${gpu%,*} 太旧，需要 GTX 16、RTX 20 系列或更新的显卡"
+  at_least "${gpu##*, }" 7.5 || die "不支持 ${gpu%,*}，需要 GTX 16、RTX 20 系列或更新的显卡"
 }
 
 # 依次尝试多个地址，sha256 留空时不校验
@@ -58,7 +58,7 @@ speed() {
   curl -sL -r 0-99999999 -m 3 -o /dev/null -w '%{speed_download}' "$1" 2> /dev/null | cut -d . -f 1 || true
 }
 
-# 官方源和国内镜像各试 3 秒，先用快的。续装时沿用上次的选择，否则已下载的包用不上
+# 官方源和国内镜像各测速 3 秒，优先使用较快的。继续安装时沿用上次的选择，以便复用已下载的包
 choose_sources() {
   local official mirror
   if [ ! -s "$TMP/sources" ]; then
@@ -131,7 +131,7 @@ install_env() {
     step "安装 Python 和依赖，约 4 GB"
     space=$(df -Pk "$LIB" | awk 'NR == 2 { print int($4 / 1048576) }')
     [ -d "$TMP/cache" ] || [ "$space" -ge 9 ] ||
-      die "磁盘空间不足，$LIB 所在的磁盘需要 9 GB，现在只有 $space GB"
+      die "磁盘空间不足，$LIB 所在磁盘需要 9 GB 可用空间，当前为 $space GB"
     [ -n "${sources:-}" ] || choose_sources
     unpack_python "$env"
     for source in "${sources[@]}"; do
@@ -206,7 +206,7 @@ EOF
 use() {
   ln -sfn "$1" "$LIB/current"
   install -m 755 "$1/cloud-rvc.sh" "$COMMAND"
-  # 关掉安装锁的描述符，否则后台的服务会一直占着锁
+  # 关闭安装锁的描述符，避免后台服务持续占用
   "$COMMAND" restart 9>&-
 }
 
@@ -218,8 +218,8 @@ main() {
   check_gpu
   mkdir -p "$TMP"
   exec 9> "$LIB/.lock"
-  flock -n 9 || die "已有一个安装正在运行"
-  trap '[ $? = 0 ] || echo "安装没有完成，解决后重新运行会接着装。" >&2' EXIT
+  flock -n 9 || die "另一个安装程序正在运行"
+  trap '[ $? = 0 ] || echo "安装未完成，处理后重新运行可继续安装。" >&2' EXIT
 
   local server env rvc previous
   previous=$(readlink "$LIB/current" || true)
@@ -234,12 +234,12 @@ main() {
   step "启动服务"
   if ! use "$server"; then
     if [ -n "$previous" ] && [ "$previous" != "$server" ]; then
-      use "$previous" && die "$VERSION 无法启动，已恢复到 ${previous##*-}"
+      use "$previous" && die "$VERSION 启动失败，已恢复到 ${previous##*-}"
     fi
-    die "已安装，但服务没有启动。解决上面的问题后运行 cloud-rvc start"
+    die "已安装，但服务启动失败。请根据以上信息处理，再运行 cloud-rvc start"
   fi
 
-  # 只留下当前版本用到的文件
+  # 只保留当前版本使用的文件
   local dir
   for dir in "$LIB"/server-* "$LIB"/env-* "$LIB"/rvc-*; do
     case "$dir" in
@@ -253,6 +253,7 @@ main() {
 安装完成。在客户端填写：
   地址  服务器地址:$("$COMMAND" port)
   密码  $("$COMMAND" password)
+服务器无法开放端口时，请使用 SSH 登录。
 
 管理命令见 cloud-rvc help
 EOF

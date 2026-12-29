@@ -6,7 +6,7 @@ services:
     ports:
       - "8443:8443"
     environment:
-      PASSWORD: "" # 至少 8 位，留空自动生成。含 $ 时写成 $$
+      PASSWORD: "" # 至少 8 位，留空自动生成。含 $ 时写作 $$
     volumes:
       - ./models:/models
       - data:/data

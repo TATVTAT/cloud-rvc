@@ -30,11 +30,11 @@ export ANDROID_HOME=/path/to/sdk
 python scripts/build_android.py
 ```
 
-产物在 `dist` 目录。
+构建结果位于 `dist` 目录。
 
 ## 测试
 
-使用模拟推理，不需要显卡。
+测试使用模拟推理，无需显卡。
 
 ```sh
 pip install -e "./server[test]"

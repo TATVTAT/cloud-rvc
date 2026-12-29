@@ -1,5 +1,6 @@
 //! 登录和模型管理，均为阻塞调用。
 
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -17,19 +18,25 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::Sha256;
 use spake2::{Ed25519Group, Identity, Password, Spake2};
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 
 use crate::protocol::VERSION;
+use crate::ssh::Ssh;
 use crate::tls::{self, Seen};
 
 const DEFAULT_PORT: u16 = 8443;
+const LOCAL: &str = "127.0.0.1";
+/// 命令不存在时的退出码。
+const NOT_FOUND: u32 = 127;
+const MISSING: &str = "未找到 cloud-rvc，Docker 部署请使用密码登录";
 const WAIT: Duration = Duration::from_secs(8);
 /// 与服务端 login.py 保持一致。
 const LETTERS: &str = "abcdefghjkmnpqrstuvwxyz23456789";
 
+const NOT_OURS: &str = "不是 cloud-rvc 服务，请检查端口";
 pub const RELOGIN: &str = "密码已更改，请重新登录";
 pub const NEW_CERTIFICATE: &str = "服务器证书已更换，请重新登录";
 
@@ -41,22 +48,77 @@ pub struct Server {
     pub key: String,
     /// 服务器证书的 SHA-256。
     pub pin: String,
+    /// 经 SSH 连接时，host 是服务器本机，port、key 和 pin 在连上服务后填写。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<Ssh>,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize)]
+/// 登录页填写的内容。
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Login {
+    /// 登录方式，"password" 或 "ssh"。
+    pub way: String,
+    pub address: String,
+    /// 端口和用户名仅用于 SSH 登录。
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    /// 接受 SSH 服务器的新指纹。
+    pub trust: bool,
+}
+
+/// 登录页上填写有误的一项。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Field {
+    #[default]
+    Address,
+    Port,
+    User,
+    Password,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Error {
     pub message: String,
+    pub field: Field,
+    /// 需要重新登录。
     pub relogin: bool,
-    /// 密码错误导致登录失败。
-    pub password: bool,
+    /// 服务未运行，可以经 SSH 启动。
+    pub stopped: bool,
+    /// SSH 服务器的指纹与上次登录时不同。
+    pub changed: bool,
+    /// 服务的登录信息已失效，经 SSH 连接时会自动更新。
+    #[serde(skip)]
+    pub(crate) stale: bool,
 }
 
+impl Error {
+    pub fn relogin(message: &str) -> Self {
+        Self {
+            relogin: true,
+            ..message.into()
+        }
+    }
+    pub(crate) fn at(field: Field, message: &str) -> Self {
+        Self {
+            field,
+            ..message.into()
+        }
+    }
+    pub(crate) fn stale(message: &str) -> Self {
+        Self {
+            stale: true,
+            ..Self::relogin(message)
+        }
+    }
+}
 impl From<String> for Error {
     fn from(message: String) -> Self {
         Self {
             message,
-            relogin: false,
-            password: false,
+            ..Default::default()
         }
     }
 }
@@ -66,8 +128,8 @@ impl From<&str> for Error {
     }
 }
 
-/// 支持 IP、域名、host:port 和粘贴的网址。
-fn parse_address(text: &str) -> Option<(String, u16)> {
+/// 支持 IP、域名、host:port 和粘贴的网址，没有写端口时使用 `default`。
+pub(crate) fn parse_address(text: &str, default: u16) -> Option<(String, u16)> {
     let text: String = text.split_whitespace().collect();
     let text = text.split_once("://").map_or(&text[..], |(_, rest)| rest);
     let text = text.split(['/', '?', '#']).next()?;
@@ -88,7 +150,7 @@ fn parse_address(text: &str) -> Option<(String, u16)> {
         url.port()
     };
     let host = url.host_str().filter(|h| !h.is_empty())?;
-    Some((host.to_string(), port.unwrap_or(DEFAULT_PORT)))
+    Some((host.to_string(), port.unwrap_or(default)))
 }
 
 /// 自动生成的密码不区分大小写，可省略连字符。
@@ -125,6 +187,9 @@ fn from_hex(text: &str) -> Option<Vec<u8>> {
     (digits.len() % 2 == 0).then(|| digits.chunks(2).map(|d| d[0] << 4 | d[1]).collect())
 }
 
+pub(crate) trait Duplex: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> Duplex for T {}
+
 type Body = BoxBody<Bytes, std::io::Error>;
 
 struct Http {
@@ -135,35 +200,31 @@ struct Http {
 
 impl Http {
     /// `pin` 为 None 时接受任意证书，由登录过程验证。
-    async fn open(host: &str, port: u16, pin: Option<&str>) -> Result<(Self, Arc<Seen>), Error> {
-        let tcp = timeout(WAIT, connect(host, port))
-            .await
-            .map_err(|_| Error::from("连接超时，请检查服务和防火墙"))??;
+    async fn open(
+        server: &Server,
+        pin: Option<&str>,
+        shared: bool,
+    ) -> Result<(Self, Arc<Seen>), Error> {
+        let stream = server.reach(shared).await?;
         let (config, seen) = tls::config(pin);
-        let name = ServerName::try_from(host.trim_matches(['[', ']']).to_string())
+        let name = ServerName::try_from(server.host.trim_matches(['[', ']']).to_string())
             .map_err(|_| Error::from("地址格式不正确"))?;
-        let not_ours = || Error::from("不是 cloud-rvc 服务，请检查端口");
         let tls = match timeout(
             WAIT,
-            TlsConnector::from(Arc::new(config)).connect(name, tcp),
+            TlsConnector::from(Arc::new(config)).connect(name, stream),
         )
         .await
         {
             Ok(Ok(tls)) => tls,
-            _ if seen.mismatch() => {
-                return Err(Error {
-                    relogin: true,
-                    ..NEW_CERTIFICATE.into()
-                })
-            }
-            _ => return Err(not_ours()),
+            _ if seen.mismatch() => return Err(Error::stale(NEW_CERTIFICATE)),
+            _ => return Err(NOT_OURS.into()),
         };
-        let (sender, connection) = handshake(TokioIo::new(tls)).await.map_err(|_| not_ours())?;
+        let (sender, connection) = handshake(TokioIo::new(tls)).await.map_err(|_| NOT_OURS)?;
         tokio::spawn(connection);
         Ok((
             Self {
                 sender,
-                host: format!("{host}:{port}"),
+                host: format!("{}:{}", server.host, server.port),
                 auth: None,
             },
             seen,
@@ -215,27 +276,36 @@ impl Http {
     }
 }
 
-pub(crate) async fn connect(host: &str, port: u16) -> Result<TcpStream, Error> {
-    let addresses = tokio::net::lookup_host(format!("{host}:{port}"))
-        .await
-        .map_err(|_| Error::from("无法解析地址"))?;
-    let mut last = Error::from("无法解析地址");
-    for address in addresses {
-        match TcpStream::connect(address).await {
-            Ok(tcp) => {
-                let _ = tcp.set_nodelay(true);
-                return Ok(tcp);
+/// `refused` 和 `silent` 是连接被拒绝和连接超时时返回的错误。
+pub(crate) async fn connect(
+    host: &str,
+    port: u16,
+    refused: Error,
+    silent: Error,
+) -> Result<TcpStream, Error> {
+    let tried = timeout(WAIT, async {
+        let mut last = Error::from("无法解析地址");
+        let Ok(addresses) = tokio::net::lookup_host(format!("{host}:{port}")).await else {
+            return Err(last);
+        };
+        for address in addresses {
+            match TcpStream::connect(address).await {
+                Ok(tcp) => {
+                    let _ = tcp.set_nodelay(true);
+                    return Ok(tcp);
+                }
+                Err(e) => {
+                    last = match e.kind() {
+                        ErrorKind::ConnectionRefused => refused.clone(),
+                        ErrorKind::TimedOut => silent.clone(),
+                        _ => "无法连接，请检查网络和地址".into(),
+                    }
+                }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => {
-                last = "连接被拒绝，请检查端口和服务".into()
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                last = "连接超时，请检查服务和防火墙".into()
-            }
-            Err(_) => last = "无法连接，请检查网络和地址".into(),
         }
-    }
-    Err(last)
+        Err(last)
+    });
+    tried.await.unwrap_or_else(|_| Err(silent.clone()))
 }
 
 /// 调用方可能已在异步环境中，因此在独立线程中运行。
@@ -259,10 +329,7 @@ fn block<T: Send>(
 fn checked((status, answer): (u16, Value)) -> Result<Value, Error> {
     match status {
         200 => Ok(answer),
-        401 => Err(Error {
-            relogin: true,
-            ..RELOGIN.into()
-        }),
+        401 => Err(Error::stale(RELOGIN)),
         _ => Err(answer["error"]
             .as_str()
             .map_or_else(|| format!("服务器返回 {status}"), String::from)
@@ -271,28 +338,122 @@ fn checked((status, answer): (u16, Value)) -> Result<Value, Error> {
 }
 
 async fn in_time<T>(work: impl std::future::Future<Output = Result<T, Error>>) -> Result<T, Error> {
-    timeout(Duration::from_secs(15), work)
+    timeout(Duration::from_secs(30), work)
         .await
         .unwrap_or_else(|_| Err("服务器没有响应".into()))
 }
 
-/// 用密码换取密钥，密码本身不会发送。
-pub fn login(address: &str, password: &str) -> Result<Server, Error> {
-    let (host, port) = parse_address(address).ok_or("地址格式不正确")?;
-    let not_ours = "不是 cloud-rvc 服务，请检查端口";
-    let wrong = |message: &str| Error {
-        password: true,
-        ..message.into()
+/// 登录服务器，`known` 是上次登录的服务器，用于核对 SSH 指纹。
+///
+/// SSH 登录时，服务可以尚未运行。
+pub fn login(form: &Login, known: Option<&Server>) -> Result<Server, Error> {
+    let bad = "地址格式不正确";
+    if form.way != "ssh" {
+        let (host, port) = parse_address(&form.address, DEFAULT_PORT).ok_or(bad)?;
+        return block(in_time(
+            Server::at(host, port, None).sign_in(&form.password),
+        ));
+    }
+    // 不含点的内容多半是误填的密码，不能发送给 DNS。
+    let (host, port) = parse_address(&form.address, form.port)
+        .filter(|(host, _)| host.contains(['.', ':']) || host == "localhost")
+        .ok_or(bad)?;
+    let known = known
+        .and_then(|server| server.ssh.as_ref())
+        .filter(|ssh| !form.trust && ssh.host == host && ssh.port == port);
+    let ssh = Ssh {
+        fingerprint: known.map_or(String::new(), |ssh| ssh.fingerprint.clone()),
+        user: form.user.trim().into(),
+        password: form.password.trim().into(),
+        host,
+        port,
     };
     block(in_time(async {
-        let (mut http, seen) = Http::open(&host, port, None).await?;
-        let pin = seen.fingerprint().ok_or(not_ours)?;
+        let ssh = ssh.login().await?;
+        match ssh.run("status").await?.0 {
+            NOT_FOUND => Err(MISSING.into()),
+            _ => Ok(Server::at(LOCAL.into(), 0, Some(ssh))),
+        }
+    }))
+}
+
+pub(crate) fn last_line(text: &str) -> Option<&str> {
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+}
+
+/// 命令失败的原因。启动失败时从日志里找最后一处报错。
+fn reason(out: &str, err: &str) -> String {
+    let mut line = last_line(err).or(last_line(out)).unwrap_or("命令执行失败");
+    if line.starts_with("错误：启动失败") {
+        let error = |line: &&str| line.contains("Error") || line.contains("错误");
+        line = out
+            .lines()
+            .rev()
+            .find(error)
+            .unwrap_or("请查看 cloud-rvc logs");
+    }
+    let line = line.trim().trim_start_matches("错误：");
+    line.chars().take(200).collect()
+}
+
+fn quote(name: &str) -> String {
+    url::form_urlencoded::byte_serialize(name.as_bytes()).collect()
+}
+
+impl Server {
+    fn at(host: String, port: u16, ssh: Option<Ssh>) -> Self {
+        Self {
+            host,
+            port,
+            key: String::new(),
+            pin: String::new(),
+            ssh,
+        }
+    }
+
+    /// 登录方式。
+    pub fn way(&self) -> &'static str {
+        if self.ssh.is_some() {
+            "ssh"
+        } else {
+            "password"
+        }
+    }
+
+    /// 界面上显示的地址。
+    pub fn address(&self) -> String {
+        match &self.ssh {
+            Some(ssh) => format!("{}@{}:{}", ssh.user, ssh.host, ssh.port),
+            None => format!("{}:{}", self.host, self.port),
+        }
+    }
+
+    /// 连接服务端口。`shared` 仅对 SSH 有效：声音和上传单独使用一条会话，互不影响。
+    pub(crate) async fn reach(&self, shared: bool) -> Result<Box<dyn Duplex>, Error> {
+        Ok(match &self.ssh {
+            Some(ssh) => Box::new(ssh.dial(self.port, shared).await?),
+            None => {
+                let refused = "连接被拒绝，请检查端口和服务".into();
+                let silent = "连接超时，请检查服务和防火墙".into();
+                Box::new(connect(&self.host, self.port, refused, silent).await?)
+            }
+        })
+    }
+
+    /// 用密码换取密钥，密码本身不会发送。
+    async fn sign_in(mut self, password: &str) -> Result<Self, Error> {
+        let wrong = |message| Error::at(Field::Password, message);
+        let (mut http, seen) = Http::open(&self, None, true).await?;
+        let pin = seen.fingerprint().ok_or(NOT_OURS)?;
         let (status, hello) = http
             .json(Method::GET, "/v1/hello", None)
             .await
-            .map_err(|_| not_ours)?;
+            .map_err(|_| NOT_OURS)?;
         if status != 200 || hello["app"] != "cloud-rvc" {
-            return Err(not_ours.into());
+            return Err(NOT_OURS.into());
         }
         match hello["v"].as_u64() {
             Some(VERSION) => {}
@@ -318,8 +479,8 @@ pub fn login(address: &str, password: &str) -> Result<Server, Error> {
         let theirs = answer["message"]
             .as_str()
             .and_then(from_hex)
-            .ok_or(not_ours)?;
-        let key = side.finish(&theirs).map_err(|_| not_ours)?;
+            .ok_or(NOT_OURS)?;
+        let key = side.finish(&theirs).map_err(|_| NOT_OURS)?;
         let mine = to_hex(&proof(&key, "client", &pin).finalize().into_bytes());
         let (status, answer) = http
             .json(
@@ -335,56 +496,101 @@ pub fn login(address: &str, password: &str) -> Result<Server, Error> {
         let theirs = answer["proof"]
             .as_str()
             .and_then(from_hex)
-            .ok_or(not_ours)?;
+            .ok_or(NOT_OURS)?;
         // 通过后才能确认服务器知道密码，且证书没有被替换。
         proof(&key, "server", &pin)
             .verify_slice(&theirs)
             .map_err(|_| wrong("服务器身份验证失败"))?;
-        let key = answer["key"]
+        self.key = answer["key"]
             .as_str()
             .filter(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_graphic()))
-            .ok_or(not_ours)?;
-        Ok(Server {
-            host: host.clone(),
-            port,
-            key: key.into(),
-            pin,
-        })
-    }))
-}
-
-fn quote(name: &str) -> String {
-    url::form_urlencoded::byte_serialize(name.as_bytes()).collect()
-}
-
-impl Server {
-    pub fn address(&self) -> String {
-        format!("{}:{}", self.host, self.port)
+            .ok_or(NOT_OURS)?
+            .into();
+        self.pin = pin;
+        Ok(self)
     }
 
-    async fn open(&self) -> Result<Http, Error> {
-        let (mut http, _) = Http::open(&self.host, self.port, Some(&self.pin)).await?;
+    /// 经 SSH 读取服务的端口和密码，重新登录服务。
+    pub(crate) async fn renew(&mut self) -> Result<(), Error> {
+        let ssh = self.ssh.clone().ok_or_else(|| Error::stale(RELOGIN))?;
+        match ssh.run("status").await?.0 {
+            0 => {}
+            3 => {
+                return Err(Error {
+                    stopped: true,
+                    ..Error::from("服务未运行")
+                })
+            }
+            NOT_FOUND => return Err(MISSING.into()),
+            _ => return Err("服务没有响应".into()),
+        }
+        let read = async |command| {
+            let (code, out, err) = ssh.run(command).await?;
+            // 登录脚本可能打印其他内容，只取最后一行。
+            match last_line(&out) {
+                Some(line) if code == 0 => Ok(line.to_string()),
+                _ => Err(Error::from(reason(&out, &err))),
+            }
+        };
+        let (port, password) = tokio::try_join!(read("port"), read("password"))?;
+        let port = port.parse().map_err(|_| "无法读取服务端口")?;
+        *self = Self::at(LOCAL.into(), port, Some(ssh))
+            .sign_in(&password)
+            .await?;
+        Ok(())
+    }
+
+    async fn open(&self, shared: bool) -> Result<Http, Error> {
+        let (mut http, _) = Http::open(self, Some(&self.pin), shared).await?;
         http.auth = Some(format!("Bearer {}", self.key));
         Ok(http)
     }
 
-    pub fn state(&self) -> Result<Value, Error> {
-        block(in_time(async {
-            checked(
-                self.open()
-                    .await?
-                    .json(Method::GET, "/v1/state", None)
-                    .await?,
-            )
-        }))
+    /// 经 SSH 连接时，服务的端口、密码或证书变化后自动重新登录，结果记录在 `self` 中。
+    async fn request(&mut self, method: Method, path: &str) -> Result<Value, Error> {
+        for _ in 0..2 {
+            if self.key.is_empty() {
+                self.renew().await?;
+            }
+            let answer = async {
+                checked(
+                    self.open(true)
+                        .await?
+                        .json(method.clone(), path, None)
+                        .await?,
+                )
+            };
+            match answer.await {
+                Err(e) if e.stale && self.ssh.is_some() => self.key.clear(),
+                answer => return answer,
+            }
+        }
+        Err("服务没有响应".into())
     }
 
-    pub fn delete(&self, name: &str) -> Result<(), Error> {
+    pub fn state(&mut self) -> Result<Value, Error> {
+        block(in_time(self.request(Method::GET, "/v1/state")))
+    }
+
+    pub fn delete(&mut self, name: &str) -> Result<(), Error> {
         let path = format!("/v1/files?name={}", quote(name));
-        block(in_time(async {
-            checked(self.open().await?.json(Method::DELETE, &path, None).await?)
-        }))
-        .map(|_| ())
+        block(in_time(self.request(Method::DELETE, &path))).map(|_| ())
+    }
+
+    /// 启动、停止或重启服务，仅支持经 SSH 连接的服务器。
+    pub fn service(&self, action: &str) -> Result<(), Error> {
+        let action = ["start", "stop", "restart"]
+            .into_iter()
+            .find(|known| *known == action)
+            .ok_or("不支持的操作")?;
+        let ssh = self.ssh.as_ref().ok_or("需要使用 SSH 登录")?;
+        block(async {
+            match ssh.run(action).await? {
+                (0, ..) => Ok(()),
+                (NOT_FOUND, ..) => Err(MISSING.into()),
+                (_, out, err) => Err(reason(&out, &err).into()),
+            }
+        })
     }
 
     fn upload(&self, file: &Path, name: &str, progress: &Progress) -> Result<(), Error> {
@@ -411,7 +617,7 @@ impl Server {
                     }
                 }
             });
-            let mut http = self.open().await?;
+            let mut http = self.open(false).await?;
             let body = BodyExt::boxed(StreamBody::new(chunks.boxed_sync()));
             let answer = tokio::select! {
                 answer = http.send(Method::POST, &path, body, Some(size)) => answer?,
@@ -464,7 +670,7 @@ impl Progress {
             let sent = self.sent.load(Ordering::Relaxed);
             still = if sent == last { still + 1 } else { 0 };
             last = sent;
-            if still > 300 {
+            if still > 600 {
                 return "上传超时".into();
             }
         }
@@ -487,7 +693,7 @@ pub struct Uploads {
 }
 
 impl Uploads {
-    pub fn start(&self, server: Server, files: Vec<PathBuf>) -> Result<(), String> {
+    pub fn start(&self, mut server: Server, files: Vec<PathBuf>) -> Result<(), String> {
         let name = |p: &Path| {
             p.file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -509,7 +715,11 @@ impl Uploads {
             for file in &files {
                 let name = name(file);
                 shared.lock().unwrap().name = name.clone();
-                match server.upload(file, &name, &progress) {
+                // 先查询状态，确认登录信息有效。
+                let sent = server
+                    .state()
+                    .and_then(|_| server.upload(file, &name, &progress));
+                match sent {
                     Ok(()) => shared.lock().unwrap().done.push(name),
                     Err(e) => {
                         shared.lock().unwrap().failure = Some(e.message);
@@ -556,7 +766,8 @@ mod tests {
             ("[2001:db8::1]:9000", "[2001:db8::1]", 9000),
             ("localhost:8443", "localhost", 8443),
         ] {
-            assert_eq!(parse_address(text), Some((host.into(), port)), "{text}");
+            let found = parse_address(text, DEFAULT_PORT);
+            assert_eq!(found, Some((host.into(), port)), "{text}");
         }
         for bad in [
             "",
@@ -567,7 +778,7 @@ mod tests {
             "[::1",
             ":8443",
         ] {
-            assert_eq!(parse_address(bad), None, "{bad}");
+            assert_eq!(parse_address(bad, DEFAULT_PORT), None, "{bad}");
         }
     }
 
@@ -584,6 +795,26 @@ mod tests {
         assert_eq!(canonical(" K7MW-p3xd 9hra "), "k7mwp3xd9hra");
         assert_eq!(canonical(" My-Pass word "), "My-Pass word");
         assert_eq!(canonical("K7MW-p3xd-9hr0"), "K7MW-p3xd-9hr0");
+    }
+
+    #[test]
+    fn reasons() {
+        let err = "bash: warning\n错误：端口 8443 已被占用，请修改 /etc/cloud-rvc.conf 中的 PORT\n";
+        assert!(reason("", err).starts_with("端口 8443 已被占用"));
+        let failed = "错误：启动失败，以上是最近的日志\n";
+        let log = "Traceback\nOSError: 1\nRuntimeError: 2\n服务异常退出，3 秒后重启\n";
+        assert_eq!(reason(log, failed), "RuntimeError: 2");
+        assert_eq!(reason("正在启动\n", failed), "请查看 cloud-rvc logs");
+        assert_eq!(reason("没有响应", ""), "没有响应");
+        assert_eq!(reason("", ""), "命令执行失败");
+    }
+
+    #[test]
+    fn stored_servers() {
+        let old = r#"{"host":"1.2.3.4","port":8443,"key":"k","pin":"p"}"#;
+        let server: Server = serde_json::from_str(old).unwrap();
+        assert!(server.ssh.is_none() && server.address() == "1.2.3.4:8443");
+        assert_eq!(serde_json::to_string(&server).unwrap(), old);
     }
 
     #[test]

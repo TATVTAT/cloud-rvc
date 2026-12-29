@@ -8,10 +8,11 @@ mod playout;
 mod protocol;
 mod server;
 mod settings;
+mod ssh;
 mod tls;
 
 pub use link::{Client, Snapshot};
 pub use playout::Playout;
 pub use protocol::{FRAME, RATE};
-pub use server::{login, Error, Server, UploadStatus, Uploads};
+pub use server::{login, Error, Login, Server, UploadStatus, Uploads};
 pub use settings::{Params, Settings};

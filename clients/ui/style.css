@@ -133,6 +133,7 @@ html.dark {
 body {
   height: 100%;
   margin: 0;
+  overflow: clip; /* 切换页面时不出现滚动条 */
   display: flex;
   flex-direction: column;
   background: var(--background);
@@ -194,7 +195,7 @@ svg {
 #status {
   flex: 1;
   min-width: 0;
-  min-height: 52px;
+  min-height: 54px;
 }
 
 #state {
@@ -720,15 +721,37 @@ progress::-webkit-progress-value {
   padding: 4px 0;
 }
 
-.slider input[type=range] {
+.rail {
+  position: relative;
   grid-column: 1 / -1;
+  height: 32px;
+}
+
+/* 只负责显示和键盘操作，拖动由 .grip 处理 */
+.rail input {
+  display: block;
   appearance: none;
   width: 100%;
-  height: 32px;
+  height: 100%;
   margin: 0;
   background: none;
-  cursor: pointer;
   outline: none;
+  pointer-events: none;
+}
+
+.grip {
+  position: absolute;
+  top: 50%;
+  left: var(--at);
+  width: 24px;
+  height: 32px;
+  translate: -50% -50%;
+  cursor: grab;
+  touch-action: pan-y;
+}
+
+.grip.held {
+  cursor: grabbing;
 }
 
 /* --from 和 --to 为填充范围，正负值从 0 开始填充 */
@@ -750,11 +773,11 @@ input[type=range]::-webkit-slider-thumb {
   transition: transform .15s;
 }
 
-input[type=range]:hover::-webkit-slider-thumb {
+.rail:has(.grip:hover) input::-webkit-slider-thumb {
   transform: scaleY(1.1);
 }
 
-input[type=range]:active::-webkit-slider-thumb {
+.rail:has(.held) input::-webkit-slider-thumb {
   transform: scaleY(1.2);
 }
 
@@ -763,6 +786,8 @@ input[type=range]:focus-visible::-webkit-slider-thumb {
 }
 
 .slider input[type=number] {
+  position: relative;
+  z-index: 1;
   height: 34px;
   padding: 0 10px;
   border: 1px solid var(--border);
@@ -807,6 +832,10 @@ input[type=number]::-webkit-inner-spin-button {
   user-select: text;
 }
 
+#f-address {
+  text-wrap: balance;
+}
+
 #errors li {
   display: flex;
   flex-wrap: wrap;
@@ -839,6 +868,82 @@ input[type=number]::-webkit-inner-spin-button {
 
 #connect-form h1 {
   margin-bottom: 12px;
+}
+
+#ways {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  margin-bottom: 16px;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--muted);
+}
+
+#ways::before {
+  content: "";
+  position: absolute;
+  inset: 3px auto 3px 3px;
+  width: calc(50% - 3px);
+  border-radius: 7px;
+  background: var(--background);
+  box-shadow: 0 1px 3px #14182426;
+  transition: translate .2s cubic-bezier(.2, 0, 0, 1);
+}
+
+.dark #ways::before {
+  background: #3d4453;
+}
+
+#ways:has([value=ssh]:checked)::before {
+  translate: 100% 0;
+}
+
+#ways label {
+  position: relative;
+  display: grid;
+  place-items: center;
+  height: 38px;
+  border-radius: 7px;
+  color: var(--muted-foreground);
+  font-weight: 600;
+  cursor: pointer;
+  transition: color .15s;
+}
+
+#ways label:hover,
+#ways label:has(:checked) {
+  color: var(--foreground);
+}
+
+#ways label:has(:focus-visible) {
+  outline: 2px solid var(--ring);
+}
+
+#ways input {
+  position: absolute;
+  opacity: 0;
+}
+
+#service,
+.buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 8px;
+}
+
+#service .btn,
+.android .buttons .btn {
+  flex: 1;
+}
+
+#service .hint {
+  flex-basis: 100%;
+}
+
+#erase {
+  color: var(--destructive);
 }
 
 .field {
@@ -888,6 +993,7 @@ input[type=number]::-webkit-inner-spin-button {
 
 .field.wrong input {
   border-color: var(--destructive);
+  box-shadow: none;
 }
 
 .field.wrong input:focus {
@@ -898,6 +1004,19 @@ input[type=number]::-webkit-inner-spin-button {
   color: var(--destructive);
 }
 
+#account {
+  display: grid;
+  grid-template-columns: 2fr 3fr;
+  align-items: start;
+  gap: 12px;
+}
+
+/* 端口框较窄，提示可以延伸到用户名下方 */
+#port-help {
+  width: 0;
+  white-space: nowrap;
+}
+
 .with-button {
   position: relative;
   display: block;
@@ -905,6 +1024,11 @@ input[type=number]::-webkit-inner-spin-button {
 
 .with-button input {
   padding-right: 64px;
+}
+
+/* 隐藏 Windows 自带的显示密码按钮 */
+.with-button input::-ms-reveal {
+  display: none;
 }
 
 #reveal {
@@ -1072,7 +1196,7 @@ input[type=number]::-webkit-inner-spin-button {
   height: 100%;
   border-radius: 0;
   background: var(--background);
-  padding: calc(20px + env(safe-area-inset-top)) 20px calc(16px + env(safe-area-inset-bottom));
+  padding: calc(20px + env(safe-area-inset-top)) 28px calc(16px + env(safe-area-inset-bottom));
 }
 
 #apps #search {
@@ -1094,12 +1218,12 @@ input[type=number]::-webkit-inner-spin-button {
 
 #apps footer .btn {
   flex: 1;
-  height: 52px;
+  height: 44px;
   border: 0;
-  border-radius: 14px;
+  border-radius: 12px;
   background: linear-gradient(100deg, #2446b8, #3570d6);
   color: #fff;
-  font-size: 16px;
+  font-size: 15px;
   font-weight: 600;
 }
 
@@ -1108,15 +1232,15 @@ body > footer {
   flex: none;
   display: flex;
   gap: 10px;
-  padding: 12px 16px calc(12px + env(safe-area-inset-bottom));
+  padding: 10px 28px calc(10px + env(safe-area-inset-bottom));
   border-top: 1px solid var(--border);
   background: var(--background);
 }
 
 body > footer button {
-  height: 52px;
-  border-radius: 14px;
-  font-size: 16px;
+  height: 44px;
+  border-radius: 12px;
+  font-size: 15px;
   font-weight: 600;
   transition: background-color .25s, color .25s, opacity .15s, scale .15s;
 }
@@ -1132,8 +1256,8 @@ body > footer button:focus-visible {
 
 body > footer #toggle {
   flex: 1;
-  height: 52px;
-  border-radius: 14px;
+  height: 44px;
+  border-radius: 12px;
   background: linear-gradient(100deg, #2446b8, #3570d6);
   color: #fff;
 }
@@ -1144,7 +1268,7 @@ body > footer #toggle.on {
 }
 
 #quit {
-  flex: 0 0 84px;
+  flex: 0 0 76px;
   border: 1px solid var(--input);
   color: var(--foreground);
 }
@@ -1153,8 +1277,71 @@ body > footer #toggle.on {
   flex: 1;
 }
 
+/* 手机：两侧留 28px，避免拖动滑块时触发系统的返回手势 */
+.android .side,
+.android .body > section {
+  padding: 18px 28px 22px;
+}
+
+.android #notice {
+  padding: 12px 28px;
+}
+
 .android .slider {
-  padding: 6px 0 2px;
+  grid-template-columns: minmax(0, 1fr) 60px;
+  padding: 6px 0 4px;
+}
+
+.android .slider input[type=number] {
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 13px;
+}
+
+.android .rail {
+  height: 28px;
+}
+
+.android .grip {
+  width: 44px;
+  height: 40px;
+}
+
+.android #models label,
+.android #files li {
+  min-height: 42px;
+}
+
+.android .select > button {
+  height: 38px !important;
+}
+
+.android .row {
+  min-height: 42px;
+}
+
+.android #connect-form {
+  padding: 28px;
+}
+
+.android h1 {
+  font-size: 20px;
+  line-height: 28px;
+}
+
+.android .field input {
+  height: 42px;
+  padding-left: 12px;
+  font-size: 15px;
+}
+
+.android #reveal {
+  height: 34px;
+}
+
+.android #ways label {
+  height: 34px;
 }
 
 #connect {
@@ -1165,9 +1352,9 @@ body > footer #toggle.on {
 
 .android #connect {
   flex: 1;
-  height: 52px;
-  border-radius: 14px;
-  font-size: 16px;
+  height: 44px;
+  border-radius: 12px;
+  font-size: 15px;
   font-weight: 600;
 }
 
@@ -1191,16 +1378,35 @@ body > footer #toggle.on {
 }
 
 .android #band {
-  padding-inline: 20px;
+  padding: calc(14px + env(safe-area-inset-top)) 28px 12px;
+}
+
+.android #state {
+  font-size: 21px;
+  line-height: 28px;
 }
 
 .android #status {
-  min-height: 52px;
+  min-height: 50px;
+}
+
+.android #trace {
+  height: 60px;
+  margin-top: 8px;
 }
 
 .android .btn[data-size=sm] {
-  height: 36px;
-  padding-inline: 14px;
+  position: relative;
+  height: 32px;
+  padding-inline: 12px;
+  font-size: 13px;
+}
+
+/* 扩大可点击范围 */
+.android .btn[data-size=sm]::after {
+  content: "";
+  position: absolute;
+  inset: -7px -3px;
 }
 
 @media (min-width: 720px) {
@@ -1230,7 +1436,11 @@ body > footer #toggle.on {
     padding: 0;
     min-height: 44px;
   }
-  .slider input[type=range] {
+  .android .slider {
+    grid-template-columns: 130px minmax(0, 1fr) 60px;
+    padding: 0;
+  }
+  .rail {
     grid-column: 2;
     grid-row: 1;
   }
@@ -1248,7 +1458,16 @@ body > footer #toggle.on {
   .field p {
     grid-column: 2;
   }
+  #account {
+    grid-template-columns: 210px minmax(0, 1fr);
+    gap: 20px;
+  }
+  #account .field:last-child {
+    grid-template-columns: auto minmax(0, 1fr);
+    column-gap: 12px;
+  }
   .actions,
+  #ways,
   #connect-form h1 {
     margin-left: 94px;
   }

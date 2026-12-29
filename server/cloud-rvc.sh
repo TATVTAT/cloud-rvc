@@ -1,5 +1,5 @@
 #!/bin/bash
-# cloud-rvc 管理命令，由 install.sh 安装。有 systemd 时交给它管理，没有时（如容器里）自己在后台运行。
+# cloud-rvc 管理命令，由 install.sh 安装。服务由 systemd 管理，没有 systemd 时（如容器内）由本脚本在后台运行。
 set -euo pipefail
 
 COMMAND=/usr/local/bin/cloud-rvc
@@ -67,7 +67,7 @@ running() {
   if systemd; then systemctl is-active --quiet cloud-rvc; else ! flock -n "$LOCK" true; fi
 }
 
-# 没有 systemd 时由它在后台守着服务，异常退出后重启
+# 没有 systemd 时在后台管理服务，异常退出后重启
 supervise() {
   exec 8> "$LOCK"
   flock -n 8 || exit 0
@@ -163,7 +163,7 @@ uninstall() {
   fi
   rm -rf "$LIB" "$DATA/cache" "$LOG" "$LOCK" "$PID" "$COMMAND"
   userdel cloud-rvc 2> /dev/null || true
-  echo "已卸载。密码和模型保留在 $DATA，不需要可以手动删除。"
+  echo "已卸载。密码和模型保留在 $DATA，不再需要时可手动删除。"
 }
 
 main() {

@@ -1,6 +1,6 @@
 """下载代码和基础模型，供 install.sh 和 Dockerfile 使用。
 
-GitHub 或 Hugging Face 连不上时换用镜像。用法：
+GitHub 或 Hugging Face 无法访问时使用镜像。用法：
 
     fetch.py server <仓库> <版本> <保存到>
     fetch.py rvc <保存到>
@@ -8,22 +8,24 @@ GitHub 或 Hugging Face 连不上时换用镜像。用法：
 
 from __future__ import annotations
 
-import base64
 import hashlib
 import io
-import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tarfile
 import time
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from urllib.parse import quote, urlsplit
+from urllib.parse import quote, unquote, urlsplit
 
-RVC = ("RVC-Project/Retrieval-based-Voice-Conversion-WebUI", "18fe9fc8e8")
+RVC = "RVC-Project/Retrieval-based-Voice-Conversion-WebUI", "18fe9fc8e8"
+RVC_PATHS = (
+    "LICENSE", "MIT协议暨相关引用库协议",
+    "RVCRealtimeVST/worker/", "configs/", "i18n/", "infer/", "tools/",
+)
 ASTRA = "KdaiP/AstraF0", "f1b4d62dc9e71cae825133b83aad1dfa58d81478"
 HUBERT = "lj1995/VoiceConversionWebUI/resolve/e6d0c1a17da07c33557852f9dfa2bd44cc75737d/hubert_base"
 HUBERT_SOURCES = (
@@ -32,20 +34,27 @@ HUBERT_SOURCES = (
     f"https://hf-mirror.com/{HUBERT}",
 )
 
+# 用不到，国内的 jsDelivr 也不提供
+SKIPPED = ".bat", ".html", ".md"
+
 unreachable = set()
 
 
+class DownloadError(Exception):
+    pass
+
+
 def get(url: str) -> bytes:
-    """连不上，或者连续 15 秒低于 100 KB/s 时抛出 OSError。"""
+    """无法连接，或连续 15 秒低于 100 KB/s 时抛出 DownloadError。"""
     limits = ["--connect-timeout", "10", "--speed-limit", "100000", "--speed-time", "15"]
     result = subprocess.run(["curl", "-fsSL", *limits, url], capture_output=True)
     if result.returncode:
-        raise OSError(result.stderr.decode(errors="replace").strip())
+        raise DownloadError(f"{url}：{result.stderr.decode(errors='replace').strip()}")
     return result.stdout
 
 
 def download(urls: list[str], sha256: str = "", rounds: int = 4) -> bytes:
-    """依次尝试各个地址，连不上的主机之后排到最后。"""
+    """依次尝试各个地址，下载失败的主机之后排到最后。"""
     error = None
     for attempt in range(rounds):
         time.sleep(3 * attempt)
@@ -53,12 +62,12 @@ def download(urls: list[str], sha256: str = "", rounds: int = 4) -> bytes:
             try:
                 data = get(url)
                 if sha256 and hashlib.sha256(data).hexdigest() != sha256:
-                    raise OSError("校验值不一致")
+                    raise DownloadError(f"{url}：校验值不一致")
                 return data
-            except OSError as exc:
+            except DownloadError as exc:
                 unreachable.add(urlsplit(url).netloc)
-                error = f"{url}：{exc}"
-    raise SystemExit(f"下载失败，请检查网络。{error}")
+                error = exc
+    raise error
 
 
 def on_github(repo: str, ref: str, path: str) -> list[str]:
@@ -75,19 +84,48 @@ def save(path: Path, data: bytes) -> None:
     os.replace(partial, path)
 
 
-def code(repo: str, ref: str, needed: Callable[[str], bool]) -> dict[str, bytes]:
-    """下载仓库里需要的文件。"""
+def from_github(repo: str, ref: str, paths: tuple[str, ...]) -> dict[str, bytes]:
+    data = get(f"https://codeload.github.com/{repo}/tar.gz/{ref}")
     try:
-        archive = tarfile.open(fileobj=io.BytesIO(get(f"https://github.com/{repo}/archive/{ref}.tar.gz")))
-        files = {m.name.partition("/")[2]: archive.extractfile(m) for m in archive if m.isfile()}
-        return {name: file.read() for name, file in files.items() if needed(name)}
-    except (OSError, EOFError, tarfile.TarError):
-        unreachable.add("raw.githubusercontent.com")
-        listing = json.loads(download([f"https://data.jsdelivr.com/v1/packages/gh/{repo}@{ref}?structure=flat"]))
-        wanted = {f["name"][1:]: base64.b64decode(f["hash"]).hex() for f in listing["files"]}
-        wanted = {name: sha256 for name, sha256 in wanted.items() if needed(name)}
-        with ThreadPoolExecutor(16) as pool:
-            return dict(zip(wanted, pool.map(lambda name: download(on_github(repo, ref, name), wanted[name]), wanted)))
+        archive = tarfile.open(fileobj=io.BytesIO(data))
+        files = {member.name.partition("/")[2]: member for member in archive if member.isfile()}
+        names = [name for name in files if name.startswith(paths) and not name.endswith(SKIPPED)]
+        return {name: archive.extractfile(files[name]).read() for name in names}
+    except (OSError, EOFError, tarfile.TarError) as exc:
+        raise DownloadError(f"{repo}：{exc}") from exc
+
+
+def from_jsdelivr(repo: str, ref: str, paths: tuple[str, ...]) -> dict[str, bytes]:
+    """从目录页得到文件列表，再逐个下载。"""
+
+    def entries(folder: str) -> list[str]:
+        page = download([f"https://cdn.jsdelivr.net/gh/{repo}@{ref}/{folder}"], rounds=2).decode()
+        found = re.findall(f'href="/gh/{repo}@[^/"]+/({folder}[^"]+)"', page)
+        if not found and folder in paths:
+            raise DownloadError(f"{repo}：无法读取 {folder} 的文件列表")
+        return [unquote(path) for path in found] or [folder[:-1]]  # 空文件也显示为目录
+
+    unreachable.add("raw.githubusercontent.com")
+    names, found = [], list(paths)
+    with ThreadPoolExecutor(16) as pool:
+        while found:
+            names += [path for path in found if not path.endswith(("/", *SKIPPED))]
+            folders = [path for path in found if path.endswith("/")]
+            found = [path for group in pool.map(entries, folders) for path in group]
+        return dict(zip(names, pool.map(lambda name: download(on_github(repo, ref, name), rounds=2), names)))
+
+
+def code(repo: str, ref: str, paths: tuple[str, ...]) -> dict[str, bytes]:
+    """下载仓库里的部分文件和目录，目录以 / 结尾。"""
+    error = None
+    for attempt in range(3):
+        time.sleep(3 * attempt)
+        for source in from_github, from_jsdelivr:
+            try:
+                return source(repo, ref, paths)
+            except DownloadError as exc:
+                error = exc
+    raise error
 
 
 def save_all(files: dict[str, bytes], target: Path) -> None:
@@ -101,23 +139,15 @@ def save_all(files: dict[str, bytes], target: Path) -> None:
 
 
 def server(repo: str, ref: str, target: Path) -> None:
-    files = code(repo, ref, lambda name: name.startswith("server/"))
+    files = code(repo, ref, ("server/",))
     save_all({name.removeprefix("server/"): data for name, data in files.items()}, target)
-
-
-def used_in_rvc(name: str) -> bool:
-    """推理用到的文件和许可证。jsDelivr 不提供 .html、.bat 和部分 .md，因此不能全部下载。"""
-    if "/" not in name:
-        return name in ("LICENSE", "MIT协议暨相关引用库协议")
-    folders = "RVCRealtimeVST/worker/", "configs/", "i18n/", "infer/", "tools/"
-    return name.startswith(folders) and name.endswith((".py", ".json", "LICENSE"))
 
 
 def rvc(target: Path) -> None:
     """下载固定版本的 RVC 和基础模型，已有的文件会跳过。"""
     if not target.exists():
         print("下载 RVC", flush=True)
-        save_all(code(*RVC, used_in_rvc), target)
+        save_all(code(*RVC, RVC_PATHS), target)
     models = {
         "astraf0.pt": (
             on_github(*ASTRA, "astraf0/astraf0.pt"),
@@ -144,4 +174,7 @@ def rvc(target: Path) -> None:
 
 if __name__ == "__main__":
     action, *args = sys.argv[1:]
-    {"server": server, "rvc": rvc}[action](*args[:-1], Path(args[-1]))
+    try:
+        {"server": server, "rvc": rvc}[action](*args[:-1], Path(args[-1]))
+    except DownloadError as exc:
+        raise SystemExit(f"下载失败，请检查网络。{exc}") from None

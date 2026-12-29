@@ -23,15 +23,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .collect();
 
     let access: serde_json::Value = serde_json::from_slice(&std::fs::read(access)?)?;
-    let server: Server = match access["password"].as_str() {
-        Some(password) => match login(access["address"].as_str().unwrap_or(""), password) {
+    let server: Server = if access["password"].is_string() {
+        match login(&serde_json::from_value(access)?, None) {
             Ok(server) => server,
             Err(e) => {
                 println!("LOGIN {}", serde_json::to_string(&e)?);
                 return Ok(());
             }
-        },
-        None => serde_json::from_value(access)?,
+        }
+    } else {
+        serde_json::from_value(access)?
     };
     let client = Client::start(server, settings.clone(), "file")?;
     let began = Instant::now();

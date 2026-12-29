@@ -81,7 +81,7 @@ def test_login(server, tmp_path):
 
     assert login(f"https://127.0.0.1:{s.port}/", s.password.upper().replace("-", "")).startswith("OK")
     wrong = json.loads(login(f"127.0.0.1:{s.port}", "wrong password").removeprefix("LOGIN "))
-    assert wrong == {"message": "密码错误", "relogin": False, "password": True}
+    assert wrong["message"] == "密码错误" and wrong["field"] == "password" and not wrong["relogin"]
     assert "连接被拒绝" in login(f"127.0.0.1:{free_port()}", s.password)
     assert "地址格式" in login("a b:c", s.password)
 

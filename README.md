@@ -15,46 +15,44 @@
 
 </div>
 
-把 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 实时变声放到自己的 NVIDIA 显卡服务器上跑，客户端采集麦克风音频发过去，再接收变声后的声音。`.pth` 和 `.index` 模型在客户端上传和切换。断线或出错时输出静音，不会漏出原声。
+cloud-rvc 在自备的 NVIDIA 显卡服务器上运行 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 实时变声。客户端采集麦克风音频并发送至服务端，再接收变声后的音频。`.pth` 和 `.index` 模型通过客户端上传和切换。连接中断或推理出错时输出静音，不输出原声。
 
-实测 NVIDIA L4 上 100 ms 音频推理约 16 ms，网络往返 175 ms 时总延迟约 340 ms（不含声卡延迟）。
+在 NVIDIA L4 上，100 ms 音频的推理时间约为 16 ms；网络往返时延为 175 ms 时，总延迟约为 340 ms（不含声卡延迟）。
 
-目前是测试版，一台服务器同一时间只能给一个客户端用。
+当前为测试版，每台服务器同一时间仅支持一个客户端。
 
-## 服务端
+## 部署服务端
 
-需要 x86_64 Linux（Ubuntu 20.04、Debian 10 或更新）、GTX 16 / RTX 20 系列或更新的 NVIDIA 显卡、525.60 以上的驱动和 9 GB 硬盘空间。
+环境要求：
+
+- x86_64 Linux：Ubuntu 20.04、Debian 10 或更高版本
+- NVIDIA 显卡：GTX 16、RTX 20 系列或更新型号，驱动版本 525.60 或更高
+- 磁盘空间：9 GB
 
 ```sh
 curl -fsSL https://cdn.jsdelivr.net/gh/TATVTAT/cloud-rvc@main/install.sh | sudo bash
 ```
 
-root 用户去掉 `sudo`。约下载 4 GB，中断后重新运行会接着装。装完会显示密码，默认端口 8443（TCP）。
+以 root 用户安装时省略 `sudo`。安装过程约下载 4 GB，中断后重新运行可继续安装。安装完成后显示登录密码，服务默认使用 TCP 端口 8443。
 
 ```sh
 cloud-rvc status            # 查看状态
-cloud-rvc start             # 启动，另有 stop 和 restart
+cloud-rvc start             # 启动，停止和重启为 stop、restart
 cloud-rvc logs -f           # 查看日志
-cloud-rvc password          # 查看密码，加 --reset 重新生成
+cloud-rvc password          # 查看密码，添加 --reset 重新生成
 cloud-rvc update            # 更新
 cloud-rvc uninstall         # 卸载，保留密码和模型
 ```
 
-端口和密码在 `/etc/cloud-rvc.conf` 里改，改完运行 `cloud-rvc restart`。模型放在 `/var/lib/cloud-rvc/models`。
+端口和密码在 `/etc/cloud-rvc.conf` 中配置，修改后运行 `cloud-rvc restart` 生效。模型存放于 `/var/lib/cloud-rvc/models`。
 
 ### AutoDL
 
-安装方法相同，每次开机后要运行一次 `cloud-rvc start`。
-
-个人用户的实例不能开放端口，需要在电脑上用 SSH 转发。端口和地址换成控制台里“登录指令”的内容，运行后保持窗口打开，客户端的服务器地址填 `127.0.0.1`：
-
-```sh
-ssh -N -L 8443:127.0.0.1:8443 -p 12345 root@connect.example.seetacloud.com
-```
+安装方法相同。个人用户的实例不支持开放端口，需在客户端选择“SSH 登录”，将控制台中的登录指令粘贴到地址框，并填写密码。实例每次开机后，在客户端点击“启动服务”，或运行 `cloud-rvc start`。
 
 ### Docker
 
-需要 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。
+需安装 [NVIDIA Container Toolkit](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/install-guide.html)。
 
 ```sh
 mkdir cloud-rvc && cd cloud-rvc
@@ -63,34 +61,40 @@ docker compose up -d
 docker compose logs
 ```
 
-首次启动会生成密码，打印在日志里。
+首次启动时自动生成密码，并输出至日志。
 
 ```sh
-# 查看密码，加 --reset 重新生成
+# 查看密码，添加 --reset 重新生成
 docker compose exec cloud-rvc password
 # 更新
 docker compose pull && docker compose up -d
 ```
 
-端口和密码在 `docker-compose.yml` 里改，改完运行 `docker compose up -d`。模型放在 `models` 文件夹。
+端口和密码在 `docker-compose.yml` 中配置，修改后运行 `docker compose up -d` 生效。模型存放于 `models` 目录。
 
-## Windows
+## 使用客户端
 
-需要 64 位 Windows 10/11。从 [Releases](https://github.com/TATVTAT/cloud-rvc/releases) 下载 `cloud-rvc.exe`。程序没有签名，SmartScreen 会拦，点“更多信息 → 仍要运行”。
+客户端支持密码登录和 SSH 登录。
 
-填服务器地址和密码，上传模型，选好输入和输出设备，点“开始音频转换”。
+密码登录需填写服务器地址和服务端密码，服务端口应允许外部访问。SSH 登录需填写服务器的 SSH 地址、端口、用户名和密码，无需开放端口，并可在客户端启动、重启和停止服务，仅适用于通过安装脚本部署的服务端；用户应为 root 或具有免密 sudo 权限。
 
-## 安卓
+### Windows
 
-KernelSU / APatch 模块，需要 arm64、Android 13 及以上，不用装 Zygisk 或 LSPosed。
+支持 64 位 Windows 10/11。从 [Releases](https://github.com/TATVTAT/cloud-rvc/releases) 下载 `cloud-rvc.exe` 并运行。程序未经数字签名，如被 SmartScreen 拦截，请选择“更多信息 → 仍要运行”。
 
-1. 从 [Releases](https://github.com/TATVTAT/cloud-rvc/releases) 下载 `cloud-rvc-kernelsu.zip`，安装后重启。
-2. 打开模块页面，填服务器地址和密码。要上传的模型先放到“下载”文件夹。
-3. 选择要变声的应用，点“开始音频转换”，再打开通话或录音。
+登录后上传模型，选择输入和输出设备，然后点击“开始音频转换”。
 
-停止后，选中的应用收到的是静音，点“退出”才会恢复真实麦克风。
+### 安卓
 
-反馈问题请提 [Issue](https://github.com/TATVTAT/cloud-rvc/issues)，附上设置页导出的日志。日志不含密码，但有服务器地址、手机型号和应用名。
+KernelSU / APatch 模块，支持 Android 13 及以上版本的 arm64 设备，不依赖 Zygisk 或 LSPosed。
+
+1. 从 [Releases](https://github.com/TATVTAT/cloud-rvc/releases) 下载 `cloud-rvc-kernelsu.zip`，安装模块后重启设备。
+2. 打开模块界面并登录。需要上传的模型应存放在“下载”文件夹中。
+3. 选择需要变声的应用，点击“开始音频转换”，然后再打开通话或录音。
+
+停止转换后，所选应用将收到静音；点击“退出”后恢复真实麦克风。
+
+反馈问题请提交 [Issue](https://github.com/TATVTAT/cloud-rvc/issues)，并附上设置页导出的日志。日志不包含密码，但包含服务器地址、手机型号和应用名称。
 
 ## 文档
 
@@ -106,4 +110,4 @@ KernelSU / APatch 模块，需要 arm64、Android 13 及以上，不用装 Zygis
 
 ## 许可
 
-[MIT](LICENSE)，请勿用于冒充他人。
+本项目基于 [MIT](LICENSE) 许可证发布。请勿用于冒充他人。
