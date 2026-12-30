@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import copy
+import functools
 import gc
 import json
 import os
@@ -23,6 +25,18 @@ def index_problem(path: str, version: str) -> str:
     if not found:
         return "无法识别 .index文件，已停用"
     return f".index文件是 {found} 格式，与 {version} 模型不匹配，已停用"
+
+
+def fade(size: int) -> np.ndarray:
+    return np.sin(0.5 * np.pi * np.linspace(0, 1, size, dtype=np.float32)) ** 2
+
+
+@functools.cache
+def load_dpdfnet(path: Path, device):
+    """更换模型时不必重新加载。"""
+    from .dpdfnet import DPDFNet
+
+    return DPDFNet(str(path), device)
 
 
 class NoiseGate:
@@ -57,33 +71,71 @@ class NoiseGate:
         return (pcm * curve).astype(np.float32)
 
 
-class InputDenoiser:
-    """输入降噪，与官方界面的处理方式相同。
+class Overlap:
+    """TorchGate 降噪，与官方界面的处理方式相同。
 
     每块与上一块重叠 overlap 个采样，淡入淡出衔接，因此增加相同长度的延迟。
     gate(音频, 参考) 从参考中估计噪声，返回降噪后的音频。
     """
 
-    def __init__(self, gate, block: int, overlap: int, history: int):
+    def __init__(self, gate, block: int, overlap: int):
         self.gate, self.block, self.overlap = gate, block, overlap
-        self.history = np.zeros(max(history, block + overlap), np.float32)
-        self.tail = None  # 上一块末尾尚未输出的部分，None 表示没有开启
+        self.reset()
+
+    def reset(self):
+        self.tail = np.zeros(self.overlap, np.float32)
+
+    def process(self, history, size):
+        out = self.gate(history[-self.block - self.overlap:], history).copy()
+        n = min(self.overlap, self.block)  # 分块可以比重叠部分短
+        rise = fade(n)
+        out[:n] = out[:n] * rise + self.tail[:n] * (1 - rise)
+        self.tail = out[self.block:].copy()
+        return out[: self.block]
+
+
+class Stream:
+    """逐块处理、自行保存状态的降噪。每个实例的状态独立，共用 model 的权重。"""
+
+    def __init__(self, model):
+        model = copy.copy(model)
+        self.reset, self.run = model.reset, model.process
+        self.reset()
+
+    def process(self, history, size):
+        return self.run(history[-size:])
+
+
+class Denoiser:
+    """对连续的声音降噪。filters 为各算法，名称为空时关闭。"""
+
+    FADE = 1920  # 40 ms
+    WARM = 24000
+
+    def __init__(self, filters: dict, history: int):
+        self.filters, self.name = filters, ""
+        self.history = np.zeros(history, np.float32)
 
     def reset(self):
         self.history.fill(0)
-        self.tail = None
+        for item in self.filters.values():
+            item.reset()
 
-    def process(self, pcm, on: bool):
+    def _run(self, name, size):
+        return self.filters[name].process(self.history, size) if name else self.history[-size:]
+
+    def process(self, pcm, name):
+        old, self.name = self.name, name
+        if name and name != old:  # 先处理之前的声音，切换后立即有输出
+            self.filters[name].reset()
+            self._run(name, min(self.WARM, len(self.history)))
         self.history = np.concatenate([self.history[len(pcm):], pcm])
-        if not on and self.tail is None:
-            return pcm
-        out = self.gate(self.history[-self.block - self.overlap:], self.history) if on else pcm
-        out, tail = out.copy(), pcm if self.tail is None else self.tail  # 刚开启时从原信号过渡，避免爆音
-        n = min(self.overlap, len(out), len(tail))  # 分块可以比重叠部分短
-        rise = np.sin(0.5 * np.pi * np.linspace(0, 1, n, dtype=np.float32)) ** 2
-        out[:n] = out[:n] * rise + tail[:n] * (1 - rise)
-        self.tail = out[self.block:].copy() if on else None
-        return out[: self.block]
+        out = self._run(name, len(pcm))
+        if name != old:  # 淡入淡出，避免爆音
+            before, out = self._run(old, len(pcm)), out.copy()
+            n = min(self.FADE, len(pcm))
+            out[:n] = out[:n] * fade(n) + before[:n] * (1 - fade(n))
+        return out
 
 
 class FakeEngine:
@@ -132,11 +184,10 @@ class RvcEngine:
         self.has_index = bool(cfg["index_path"]) and not self.notice
         self.gate = NoiseGate()
         self.block_frame = self.engine.block_frame
-        self._add_denoise()
+        self._add_denoise(root)
         self.engine.prewarm()
-        for on in (True, False):  # 首次降噪较慢
-            self.output_denoise = on
-            self.engine.process(self.input_denoise.process(np.zeros(self.block_frame, np.float32), on), 0, 0, 0, 1, -60.0)
+        for name in ("dpdfnet", "torchgate", ""):  # 首次降噪较慢
+            self._convert(np.zeros(self.block_frame, np.float32), name, name, 0, 0, 0, 1)
         self.reset()
         self.device = str(self.engine.config.device)
         if self.device.startswith("cuda"):
@@ -144,8 +195,8 @@ class RvcEngine:
         elif os.environ.get("CLOUD_RVC_ALLOW_CPU") != "1":
             raise RuntimeError("没有检测到可用的 NVIDIA 显卡")
 
-    def _add_denoise(self):
-        """RVC 的流式推理没有降噪，这里加上官方界面中的两种。"""
+    def _add_denoise(self, root: Path):
+        """RVC 的流式推理没有降噪，这里加上官方界面中的输入和输出降噪，并可换用 DPDFNet。"""
         import torch
         from tools.torchgate import TorchGate
 
@@ -157,18 +208,24 @@ class RvcEngine:
             pcm, history = (torch.from_numpy(x).to(device).unsqueeze(0) for x in (pcm, history))
             return clean(pcm, history).squeeze(0).cpu().numpy()
 
-        self.input_denoise = InputDenoiser(gate, e.block_frame, e.sola_buffer_frame, len(e.input_wav))
-        self.output_denoise = False
+        dpdfnet = load_dpdfnet(root / "assets/dpdfnet8_48khz_hr.pth", device)
+        self.input_denoise = Denoiser({
+            "dpdfnet": Stream(dpdfnet),
+            "torchgate": Overlap(gate, e.block_frame, e.sola_buffer_frame),
+        }, max(len(e.input_wav), e.block_frame + e.sola_buffer_frame))
+        # 每次推理的结果有一段与上一块重叠，DPDFNet 需要连续的声音，因此放在衔接之后
+        self.output_denoise = Denoiser({"dpdfnet": Stream(dpdfnet)}, max(Denoiser.WARM, e.block_frame))
+        self.output_gate = False
         self.output_history = torch.zeros_like(e.input_wav)
         infer, resampler, e.resampler2 = e.rvc.infer, e.resampler2, None
 
         def convert(*args):
-            """输出降噪在重采样之后、响度混合之前。"""
+            """TorchGate 的输出降噪在重采样之后、响度混合之前。"""
             wav = infer(*args)
             if resampler is not None:
                 wav = e.run_cuda_graph(resampler, "vst-output-resample", lambda x: resampler(x), wav)
             self.output_history = torch.cat([self.output_history[e.block_frame:], wav[-e.block_frame:]])
-            if self.output_denoise:
+            if self.output_gate:
                 wav = clean(wav.unsqueeze(0), self.output_history.unsqueeze(0)).squeeze(0)
             return wav
 
@@ -179,6 +236,7 @@ class RvcEngine:
         e = self.engine
         self.gate.reset()
         self.input_denoise.reset()
+        self.output_denoise.reset()
         self.output_history.zero_()
         for buffer in (e.input_wav, e.input_wav_res, e.sola_buffer, e.rvc.cache_pitch, e.rvc.cache_pitchf):
             buffer.zero_()
@@ -186,10 +244,17 @@ class RvcEngine:
 
     def process(self, pcm, p):
         index_rate = p["index_rate"] if self.has_index else 0.0
-        pcm = self.gate.process(pcm, p["threshold"])
-        pcm = self.input_denoise.process(pcm, p["input_denoise"])
-        self.output_denoise = p["output_denoise"]
-        return self.engine.process(pcm, p["pitch"], p["formant"], index_rate, p["rms_mix"], -60.0)
+        return self._convert(
+            self.gate.process(pcm, p["threshold"]),
+            p["input_denoiser"] if p["input_denoise"] else "",
+            p["output_denoiser"] if p["output_denoise"] else "",
+            p["pitch"], p["formant"], index_rate, p["rms_mix"])
+
+    def _convert(self, pcm, before, after, *values):
+        """before 和 after 为输入、输出降噪的算法，名称为空时关闭。"""
+        self.output_gate = after == "torchgate"
+        pcm = self.engine.process(self.input_denoise.process(pcm, before), *values, -60.0)
+        return self.output_denoise.process(pcm, after if after == "dpdfnet" else "")
 
 
 def main() -> None:

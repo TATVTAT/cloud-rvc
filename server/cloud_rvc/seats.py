@@ -70,7 +70,9 @@ class Seat:
         engine, choice = self.engine, self.choice
         overlap = choice.params["crossfade_ms"]
         if choice.params["input_denoise"]:
-            overlap += min(overlap, 40)
+            overlap += 50 if choice.params["input_denoiser"] == "dpdfnet" else min(overlap, 40)
+        if choice.params["output_denoise"] and choice.params["output_denoiser"] == "dpdfnet":
+            overlap += 50
         return {
             "engine": engine.state if self.loaded or not choice.model else "loading",
             "error": engine.error,

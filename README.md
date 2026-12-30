@@ -31,6 +31,22 @@ cloud-rvc 在自备的 NVIDIA 显卡服务器上运行 [RVC](https://github.com/
 
 均为默认设置，不含声卡延迟。官方数值按算法延迟公式计算，不含推理时间；cloud-rvc 在 NVIDIA L4 上测得，30 ms 为模拟网络。减小“采样长度”可降低延迟，但会影响音质。
 
+## 降噪
+
+输入降噪和输出降噪可分别选择 TorchGate（RVC 官方界面使用的算法）或 [DPDFNet](https://github.com/ceva-ip/DPDFNet)，默认关闭，在服务端运行。
+
+| 降噪 | 增加延迟 | 安静 | 风扇声 | 键盘声 | 旁人说话 | 停顿噪声 |
+|---|---|---|---|---|---|---|
+| 关闭 | – | 95 | 48 | 67 | 66 | -18 dB |
+| 输入 TorchGate | 约 50 ms | 84 | 56 | 60 | 64 | -28 dB |
+| 输入 DPDFNet | 约 90 ms | 84 | 76 | 80 | 69 | -68 dB |
+| 输出 TorchGate | 约 10 ms | 92 | 49 | 67 | 66 | -19 dB |
+| 输出 DPDFNet | 约 80 ms | 89 | 47 | 64 | 66 | -30 dB |
+
+中间四列为变声结果与无噪声时的内容相似度，满分 100；停顿噪声在风扇声下测得，数值越低越安静。噪声为后期混入。
+
+有风扇声或键盘声时，建议输入降噪使用 DPDFNet。输出降噪只降低停顿处的噪声，不提高清晰度。DPDFNet 会减弱气声和耳语，环境安静时建议关闭。
+
 ## 部署服务端
 
 环境要求：
@@ -138,6 +154,7 @@ KernelSU / APatch 模块，支持 Android 13 及以上版本的 arm64 设备，�
 ## 致谢
 
 - [Retrieval-based-Voice-Conversion-WebUI](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI)
+- [DPDFNet](https://github.com/ceva-ip/DPDFNet)
 - [MicMask](https://github.com/Taocrypt/MicMask)
 - [scrcpy](https://github.com/Genymobile/scrcpy)
 - [Basecoat](https://github.com/hunvreus/basecoat)

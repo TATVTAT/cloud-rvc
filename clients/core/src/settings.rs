@@ -1,5 +1,13 @@
 use serde::{Deserialize, Serialize};
 
+/// 降噪的算法。
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Denoiser {
+    Dpdfnet,
+    Torchgate,
+}
+
 /// 变声参数，由客户端保存。
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -14,6 +22,8 @@ pub struct Params {
     pub extra_ms: u32,
     pub input_denoise: bool,
     pub output_denoise: bool,
+    pub input_denoiser: Denoiser,
+    pub output_denoiser: Denoiser,
 }
 
 impl Default for Params {
@@ -30,6 +40,8 @@ impl Default for Params {
             extra_ms: 2500,
             input_denoise: false,
             output_denoise: false,
+            input_denoiser: Denoiser::Dpdfnet,
+            output_denoiser: Denoiser::Torchgate,
         }
     }
 }

@@ -116,7 +116,10 @@ def test_files(server):
 
             assert (await change(params={"pitch": 300}))["type"] == "error"
             m = await change(params={"crossfade_ms": 150, "input_denoise": True})
-            assert m["params"]["crossfade_ms"] == 150 and m["lag_ms"] == 150 + 40 + 5 + 10
+            assert m["params"]["crossfade_ms"] == 150 and m["lag_ms"] == 150 + 50 + 5 + 10
+            assert (await change(params={"input_denoiser": "torchgate"}))["lag_ms"] == 150 + 40 + 5 + 10
+            assert (await change(params={"output_denoise": True}))["lag_ms"] == 150 + 40 + 5 + 10
+            assert (await change(params={"output_denoiser": "dpdfnet"}))["lag_ms"] == 150 + 40 + 50 + 5 + 10
             assert (await change(model="../x.pth"))["type"] == "error"
             await call("DELETE", "/v1/files?name=voice.pth", 400)  # 使用中
             m = await change(params={"pitch": 3, "block_ms": 200}, model="new.pth")

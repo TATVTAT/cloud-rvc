@@ -128,3 +128,5 @@ SSH 登录由客户端实现，通信协议不变。客户端登录服务器后�
 | `extra_ms` | 额外推理时长 | 50–5000，10 的倍数 |
 | `input_denoise` | 输入降噪 | 布尔值 |
 | `output_denoise` | 输出降噪 | 布尔值 |
+| `input_denoiser` | 无 | 输入降噪的算法，`dpdfnet`（默认）或 `torchgate` |
+| `output_denoiser` | 无 | 输出降噪的算法，`torchgate`（默认）或 `dpdfnet` |

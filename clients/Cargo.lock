@@ -539,7 +539,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-rvc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cloud-rvc-core",
  "rfd",
@@ -554,7 +554,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-rvc-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "futures-util",
  "getrandom 0.3.4",
@@ -578,7 +578,7 @@ dependencies = [
 
 [[package]]
 name = "cloud-rvcd"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "base64 0.22.1",
  "cloud-rvc-core",

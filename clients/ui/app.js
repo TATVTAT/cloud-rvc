@@ -321,12 +321,24 @@ function buildSliders() { for (const [group, name, title, min, max, step, digits
   $(group).append(row);
 } }
 
-/** 降噪开关，立即生效。 */
-function buildSwitches() { for (const name of ["input_denoise", "output_denoise"]) {
-  const box = $(name), fill = () => { box.checked = Boolean(config.settings.params[name]); };
-  box.onchange = () => { config.settings.params[name] = box.checked; save(); };
-  refill.push(fill);
-  fill();
+const DENOISERS = { torchgate: "TorchGate", dpdfnet: "DPDFNet" };
+const has = (param) => !server || param in server.params;
+/** 实际使用的降噪算法，空为关闭。旧版服务端只有 TorchGate。 */
+const denoiser = (name, { params } = config.settings) => !params[name] ? "" : has(`${name}r`) ? params[`${name}r`] : "torchgate";
+/** 降噪设置，立即生效。 */
+function denoisers() { for (const name of ["input_denoise", "output_denoise"]) {
+  const old = !has(`${name}r`), value = denoiser(name);
+  if (changed(name, [value, old])) {
+    const items = Object.entries(DENOISERS).map(([key, text]) => key === "dpdfnet" && old ? [key, `${text}（需更新服务端）`, true] : [key, text]);
+    select(name, [["", "关闭"], ...items], value, (chosen) => {
+      const { params } = config.settings;
+      params[name] = Boolean(chosen);
+      if (chosen) params[`${name}r`] = chosen;
+      changed(name, [chosen, old]);
+      save();
+    });
+  }
+  $(`${name}-button`).disabled = !has(name); // 更早的服务端没有降噪
 } }
 
 // ---- 状态 ----
@@ -402,8 +414,9 @@ function entries() {
   for (const [group, name, title, , , , digits, scale] of SLIDERS) {
     if (params[name] !== config.defaults[name]) set[group].push(`${title} ${(params[name] / scale).toFixed(digits)}`);
   }
-  if (params.input_denoise) set.performance.push("输入降噪");
-  if (params.output_denoise) set.performance.push("输出降噪");
+  for (const [name, title] of [["input_denoise", "输入降噪"], ["output_denoise", "输出降噪"]]) {
+    if (params[name]) set.performance.push(`${title} ${DENOISERS[denoiser(name)]}`);
+  }
   const empty = server && !server.files.some((f) => f.name.toLowerCase().endsWith(".pth"));
   fillEntry("voices", upload?.active ? `上传中 ${upload.percent ?? 0}%` : empty ? "暂无模型" : model || "未选择", !model);
   fillEntry("apps", appNames() || "未选择", !config.apps.length);
@@ -808,7 +821,7 @@ function load() {
   if (line.textContent !== address) line.replaceChildren(...address.split(/(?<=[@.])/).flatMap((part) => [part, make("wbr")]));
   put($("f-protocol"), running && now.snapshot?.connected ? now.snapshot.protocol : "–");
   put($("f-gpu"), !server ? "–" : server.gpu === "" ? "未检测到" : server.gpu ?? "检测中");
-  for (const name of ["input_denoise", "output_denoise"]) $(name).disabled = Boolean(server) && !(name in server.params); // 旧版服务端没有降噪
+  denoisers();
   put($("f-clients"), server?.clients ? `${server.clients.used} / ${server.clients.limit}` : "–");
   put($("f-server"), server?.version ?? "–");
   put($("f-client"), config.version);
@@ -1080,7 +1093,8 @@ async function start() {
   config = await invoke("get_config");
   fillStored();
   buildSliders();
-  buildSwitches();
+  refill.push(denoisers);
+  denoisers();
   if (!windows) [$("pinned").checked, $("logging").checked] = [config.notice, !config.silent];
   load();
   show(config.address ? "main" : "connect", 0);

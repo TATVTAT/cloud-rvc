@@ -832,15 +832,10 @@ input[type=range]:focus-visible::-webkit-slider-thumb {
   display: none;
 }
 
-#switches {
+#denoise {
   margin-top: 12px;
   padding-top: 8px;
   border-top: 1px solid var(--border);
-}
-
-#switches .line {
-  min-height: 44px;
-  cursor: pointer;
 }
 
 input[type=number]::-webkit-inner-spin-button {
@@ -1335,6 +1330,10 @@ body > footer #toggle.on {
 
 .android .row {
   min-height: 42px;
+}
+
+.android #denoise .row {
+  min-height: 48px;
 }
 
 .android #connect-form {

@@ -36,7 +36,8 @@ def test_decoder_rejects_garbage():
 def test_params():
     values = {"block_ms": 254, "crossfade_ms": 150, "extra_ms": 51, "pitch": 12, "input_denoise": True}
     assert validate_params(values) == {**values, "block_ms": 250, "extra_ms": 50}
-    for bad in ({"x": 1}, {"pitch": 99}, {"pitch": "1"}, {"pitch": True}, {"pitch": float("nan")}, {"input_denoise": 1}, []):
+    for bad in ({"x": 1}, {"pitch": 99}, {"pitch": "1"}, {"pitch": True}, {"pitch": float("nan")},
+                {"input_denoise": 1}, {"input_denoiser": "x"}, {"output_denoiser": 1}, []):
         with pytest.raises(ValueError):
             validate_params(bad)
 
@@ -205,8 +206,8 @@ def test_noise_gate():
 
 
 @pytest.mark.parametrize("size", [960, 4800])
-def test_input_denoise_joins_blocks(size):
-    from cloud_rvc.engine.worker import InputDenoiser
+def test_denoise_joins_blocks(size):
+    from cloud_rvc.engine.worker import Denoiser, Overlap
 
     t = np.arange(48000, dtype=np.float32)
     voice = 0.3 * np.sin(t * 0.03, dtype=np.float32)
@@ -216,13 +217,64 @@ def test_input_denoise_joins_blocks(size):
         seen.append(len(history))
         return pcm
 
-    blocks = voice.reshape(-1, size)
-    denoiser = InputDenoiser(gate, size, 1920, 24000)
-    out = np.concatenate([denoiser.process(b, 9600 <= i * size < 33600) for i, b in enumerate(blocks)])
-    assert len(out) == len(voice) and set(seen) == {24000} and len(seen) == 24000 // size
+    denoiser = Denoiser({"torchgate": Overlap(gate, size, 1920)}, 24000)
+    out = np.concatenate([
+        denoiser.process(b, "torchgate" if 9600 <= i * size < 33600 else "")
+        for i, b in enumerate(voice.reshape(-1, size))])
+    # 开启时先处理一次之前的声音，关闭时多处理一块用于淡出
+    assert len(out) == len(voice) and set(seen) == {24000} and len(seen) == 24000 // size + 2
     fade = min(size, 1920)
     np.testing.assert_array_equal(out[:9600], voice[:9600])
     # 开启期间只延后 40 ms，衔接处没有变化
     np.testing.assert_allclose(out[9600 + fade : 33600], voice[7680 + fade : 31680], atol=1e-5)
     np.testing.assert_array_equal(out[33600 + fade :], voice[33600 + fade :])
     assert np.abs(np.diff(out)).max() < 0.02  # 开关时没有爆音
+
+
+def test_denoise_switches_algorithm():
+    from cloud_rvc.engine.worker import Denoiser, Stream
+
+    class Delay:
+        """只延后，不改变声音。"""
+
+        def __init__(self, count):
+            self.count = count
+            self.reset()
+
+        def reset(self):
+            self.left = np.zeros(self.count, np.float32)
+
+        def process(self, pcm):
+            joined = np.concatenate([self.left, pcm])
+            self.left = joined[len(pcm):]
+            return joined[: len(pcm)]
+
+    voice = 0.3 * np.sin(np.arange(48000, dtype=np.float32) * 0.03, dtype=np.float32)
+    denoiser = Denoiser({"a": Stream(Delay(2400)), "b": Stream(Delay(960))}, 24000)
+    names = [""] * 2 + ["a"] * 3 + ["b"] * 3 + ["a"] * 2
+    out = np.concatenate([denoiser.process(b, name) for b, name in zip(voice.reshape(-1, 4800), names)])
+    # 切换后立即有声音，不受上次使用时的状态影响
+    for start, end, delay in ((9600, 24000, 2400), (24000, 38400, 960), (38400, 48000, 2400)):
+        np.testing.assert_allclose(out[start + 1920 : end], voice[start + 1920 - delay : end - delay], atol=1e-6)
+    assert np.abs(np.diff(out)).max() < 0.02
+    denoiser.reset()
+    assert not denoiser.process(np.zeros(4800, np.float32), "a").any()
+
+
+def test_denoise_streams_are_independent():
+    from cloud_rvc.engine.worker import Stream
+
+    class Sum:
+        def reset(self):
+            self.state = 0
+
+        def process(self, pcm):
+            self.state = self.state + pcm.sum()
+            return self.state
+
+    model = Sum()
+    first, second = Stream(model), Stream(model)
+    one = np.ones(480, np.float32)
+    assert (first.process(one, 480), first.process(one, 480), second.process(one, 480)) == (480, 960, 480)
+    second.reset()
+    assert first.process(one, 480) == 1440

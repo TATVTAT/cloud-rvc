@@ -19,6 +19,8 @@ from cryptography.x509.oid import NameOID
 
 from .login import LETTERS
 
+DENOISERS = ("torchgate", "dpdfnet")
+
 # 名称: (默认值, 最小值, 最大值, 类型)，与官方实时界面相同
 PARAMS = {
     "pitch": (0.0, -16.0, 16.0, float),
@@ -31,6 +33,9 @@ PARAMS = {
     "extra_ms": (2500, 50, 5000, int),
     "input_denoise": (False, False, True, bool),
     "output_denoise": (False, False, True, bool),
+    # 降噪的算法，与开关分开，兼容只有开关的旧版本
+    "input_denoiser": ("dpdfnet", None, None, DENOISERS),
+    "output_denoiser": ("torchgate", None, None, DENOISERS),
 }
 # 修改后需要重新加载模型
 RELOAD_PARAMS = ("block_ms", "crossfade_ms", "extra_ms")
@@ -44,6 +49,11 @@ def validate_params(values: dict) -> dict:
         if name not in PARAMS:
             raise ValueError(f"未知参数：{name}")
         _, low, high, kind = PARAMS[name]
+        if isinstance(kind, tuple):
+            if value not in kind:
+                raise ValueError(f"{name} 必须是 {'、'.join(kind)}")
+            out[name] = value
+            continue
         if isinstance(value, bool) != (kind is bool) or not isinstance(value, (int, float)):
             raise ValueError(f"{name} 必须是{'布尔值' if kind is bool else '数字'}")
         if not low <= value <= high:  # NaN 也会被拒绝

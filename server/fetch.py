@@ -27,6 +27,9 @@ RVC_PATHS = (
     "RVCRealtimeVST/worker/", "configs/", "i18n/", "infer/", "tools/",
 )
 ASTRA = "KdaiP/AstraF0", "f1b4d62dc9e71cae825133b83aad1dfa58d81478"
+# 本仓库 assets 分支中的副本，来自 https://huggingface.co/Ceva-IP/DPDFNet
+DPDFNET = "TATVTAT/cloud-rvc", "a7cbbd744211ee55aabaff991caa745c4748f4ce"
+DPDFNET_FILE = "Ceva-IP/DPDFNet/resolve/dd6818d00f50c836fed43a6243ebe49116de5964/checkpoints/dpdfnet8_48khz_hr.pth"
 HUBERT = "lj1995/VoiceConversionWebUI/resolve/e6d0c1a17da07c33557852f9dfa2bd44cc75737d/hubert_base"
 HUBERT_SOURCES = (
     f"https://huggingface.co/{HUBERT}",
@@ -165,6 +168,13 @@ def rvc(target: Path) -> None:
         "hubert_base/pytorch_model.bin": (
             [f"{source}/pytorch_model.bin" for source in HUBERT_SOURCES],
             "cc8c20f4b90a520757260197a3ff2505705a7adbd20ad9eeaa4e1a9b38442ef5"),
+        "dpdfnet8_48khz_hr.pth": (
+            [*on_github(*DPDFNET, "dpdfnet8_48khz_hr.pth"),
+             f"https://huggingface.co/{DPDFNET_FILE}", f"https://hf-mirror.com/{DPDFNET_FILE}"],
+            "7ade8f393e6b845a7f7e8e42b6c7cf169f6821e8489faf8f7fe0792b30482abe"),
+        "dpdfnet-LICENSE": (
+            on_github(*DPDFNET, "LICENSE"),
+            "c71d239df91726fc519c6eb72d318ec65820627232b2f796219e87dcf35d0ab4"),
     }
     for name, (urls, sha256) in models.items():
         path = target / "assets" / name
