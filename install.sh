@@ -2,7 +2,7 @@
 # 安装或更新 cloud-rvc 服务端。中断后重新运行可继续安装，不影响密码和模型。
 set -euo pipefail
 
-VERSION=0.0.4
+VERSION=0.1.0
 REPO=TATVTAT/cloud-rvc
 PYTHON=cpython-3.12.16%2B20261211-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
 PYTHON_SHA256=cd332a11067f6b347839bc5f88a350b0bc00437a1e1db7629d66e03a7d4fba56
@@ -13,10 +13,13 @@ TMP=$LIB/tmp
 CONF=/etc/cloud-rvc.conf
 COMMAND=/usr/local/bin/cloud-rvc
 UNIT=/etc/systemd/system/cloud-rvc.service
+abandon=""
 
 step() { printf '\n==> %s\n' "$*"; }
 die() { printf '\n错误：%s\n' "$*" >&2; exit 1; }
-at_least() { [ "$(printf '%s\n' "$1" "$2" | sort -V | head -n 1)" = "$2" ]; }
+# 测试版（如 1.0.0-beta.1）低于正式版
+at_least() { [ "$(printf '%s\n' "$1" "$2" | tr - '~' | sort -V | head -n 1)" = "$(tr - '~' <<< "$2")" ]; }
+free_space() { df -Pk "$LIB" | awk 'NR == 2 { print int($4 / 1048576) }'; }
 
 check_system() {
   [ "$(id -u)" = 0 ] || die "需要 root 权限，请改用 sudo bash 运行"
@@ -38,13 +41,13 @@ check_gpu() {
   at_least "${gpu##*, }" 7.5 || die "不支持 ${gpu%,*}，需要 GTX 16、RTX 20 系列或更新的显卡"
 }
 
-# 依次尝试多个地址，sha256 留空时不校验
+# 依次尝试多个地址，逐轮放宽对速度的要求。sha256 留空时不校验
 fetch() {
   local target=$1 sha256=$2 round url
   shift 2
   for round in 1 2 3 4; do
     for url in "$@"; do
-      if curl -fsSL --connect-timeout 10 --speed-limit 100000 --speed-time 15 -o "$target" "$url"; then
+      if curl -fsSL --connect-timeout 10 --speed-limit "$((100000 / round / round))" --speed-time 15 -o "$target" "$url"; then
         [ -n "$sha256" ] || return 0
         ! echo "$sha256  $target" | sha256sum -c --quiet > /dev/null 2>&1 || return 0
       fi
@@ -106,8 +109,9 @@ unpack_python() {
 install_server() {
   local source python ref=v$VERSION
   server=$LIB/server-$VERSION
-  source=$(dirname "${BASH_SOURCE[0]:-/nonexistent/install.sh}")/server
-  if [ -f "$source/pyproject.toml" ]; then
+  source=${BASH_SOURCE[0]:-}
+  # 在仓库中运行时安装本地的代码
+  if [[ $source == *install.sh ]] && source=$(dirname "$source")/server && [ -f "$source/pyproject.toml" ]; then
     rm -rf "$server"
     cp -R "$source" "$server"
   elif [ ! -f "$server/.ready" ]; then
@@ -127,9 +131,9 @@ install_server() {
 install_env() {
   local space source
   env=$LIB/env-$(cat "$server/requirements.txt" <(echo "$PYTHON_SHA256") | sha256sum | cut -c 1-12)
-  if ! { [ -f "$env/.ready" ] && "$env/bin/python3" -c 'import aiohttp, av, faiss, torch, transformers'; } 2> /dev/null; then
+  if ! { [ -f "$env/.ready" ] && HOME=$TMP "$env/bin/python3" -c 'import aiohttp, av, faiss, torch, transformers'; } 2> /dev/null; then
     step "安装 Python 和依赖，约 4 GB"
-    space=$(df -Pk "$LIB" | awk 'NR == 2 { print int($4 / 1048576) }')
+    space=$(free_space)
     [ -d "$TMP/cache" ] || [ "$space" -ge 9 ] ||
       die "磁盘空间不足，$LIB 所在磁盘需要 9 GB 可用空间，当前为 $space GB"
     [ -n "${sources:-}" ] || choose_sources
@@ -138,7 +142,10 @@ install_env() {
       "use_$source"
       ! install_packages || break
     done
-    [ -f "$env/.ready" ] || die "依赖下载失败，请检查网络"
+    if [ ! -f "$env/.ready" ]; then
+      [ "$(free_space)" -ge 1 ] || die "磁盘空间不足，请清理 $LIB 所在磁盘"
+      die "依赖下载失败，请检查网络"
+    fi
   fi
   ln -sfn "$env" "$server/env"
 }
@@ -164,7 +171,7 @@ install_rvc() {
 
 check_cuda() {
   local error
-  error=$("$server/env/bin/python3" -c 'import torch; torch.zeros(1, device="cuda")' 2>&1 | tail -n 1) ||
+  error=$(HOME=$TMP "$server/env/bin/python3" -c 'import torch; torch.zeros(1, device="cuda")' 2>&1 | tail -n 1) ||
     die "显卡无法使用，请更新 NVIDIA 驱动。$error"
 }
 
@@ -221,22 +228,28 @@ main() {
   mkdir -p "$TMP"
   exec 9> "$LIB/.lock"
   flock -n 9 || die "另一个安装程序正在运行"
-  trap '[ $? = 0 ] || echo "安装未完成，处理后重新运行可继续安装。" >&2' EXIT
-
   local server env rvc previous
   previous=$(readlink "$LIB/current" || true)
+  [ -n "$previous" ] || abandon="放弃安装时请删除 $LIB"
+  [ -z "$previous" ] || at_least "$VERSION" "${previous##*/server-}" ||
+    die "已安装更高版本 ${previous##*/server-}，不能安装 $VERSION"
+  trap '[ $? = 0 ] || echo "安装未完成，处理后重新运行可继续安装。$abandon" >&2' EXIT
+
+  # 临时文件不写入 /tmp 和用户目录
+  export TMPDIR=$TMP
   install_server
   install_env
   install_rvc
   check_cuda
   configure
+  unset TMPDIR
   rm -rf "$TMP"
   trap - EXIT
 
   step "启动服务"
   if ! use "$server"; then
     if [ -n "$previous" ] && [ "$previous" != "$server" ]; then
-      use "$previous" && die "$VERSION 启动失败，已恢复到 ${previous##*-}"
+      use "$previous" && die "$VERSION 启动失败，已恢复到 ${previous##*/server-}"
     fi
     die "已安装，但服务启动失败。请根据以上信息处理，再运行 cloud-rvc start"
   fi

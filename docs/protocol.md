@@ -64,7 +64,7 @@ SSH 登录由客户端实现，通信协议不变。客户端登录服务器后�
 
 ## QUIC
 
-优先使用 QUIC。UDP 不通、短时间内断开两次或持续严重丢包时，客户端改用 WebSocket。经 SSH 连接时只能使用 WebSocket。
+优先使用 QUIC。UDP 不通、短时间内断开两次或持续严重丢包时，客户端改用 WebSocket，再次断线后重新尝试。经 SSH 连接时只能使用 WebSocket。
 
 - ALPN 为 `cloud-rvc`，端口与 HTTPS 相同，证书指纹必须一致。
 - 控制消息使用客户端打开的第一个双向流，每行一条 JSON。`hello` 需增加 `"key"`，`codec` 只能使用 `opus`。

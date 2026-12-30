@@ -18,6 +18,7 @@ import android.graphics.drawable.Icon;
 import android.os.Build;
 import android.os.Process;
 import android.service.notification.StatusBarNotification;
+import android.system.Os;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -105,6 +106,14 @@ final class Notice {
                 .getMethod("createNotificationChannelsForPackage", String.class, int.class, slice)
                 .invoke(service, "android", Process.SYSTEM_UID,
                         slice.getConstructor(List.class).newInstance(Collections.singletonList(channel)));
+    }
+
+    /** 卸载模块时删除通知渠道，只能由系统用户删除。 */
+    static void forget() throws Exception {
+        Os.setuid(Process.SYSTEM_UID);
+        Object service = NotificationManager.class.getMethod("getService").invoke(null);
+        Class.forName("android.app.INotificationManager")
+                .getMethod("deleteNotificationChannel", String.class, String.class).invoke(service, "android", CHANNEL);
     }
 
     /** 通知被丢弃时系统不会报错，因此查询是否已显示。 */

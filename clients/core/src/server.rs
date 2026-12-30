@@ -135,6 +135,7 @@ impl From<&str> for Error {
 /// 支持 IP、域名、host:port 和粘贴的网址，没有写端口时使用 `default`。
 pub(crate) fn parse_address(text: &str, default: u16) -> Option<(String, u16)> {
     let text: String = text.split_whitespace().collect();
+    let text = text.replace('：', ":"); // 中文输入法
     let text = text.split_once("://").map_or(&text[..], |(_, rest)| rest);
     let text = text.split(['/', '?', '#']).next()?;
     let bare_v6 = text.parse::<std::net::Ipv6Addr>().is_ok();
@@ -805,6 +806,7 @@ mod tests {
             ("2001:db8::443", "[2001:db8::443]", 8443),
             ("[2001:db8::1]:9000", "[2001:db8::1]", 9000),
             ("localhost:8443", "localhost", 8443),
+            ("1.2.3.4：9000", "1.2.3.4", 9000),
         ] {
             let found = parse_address(text, DEFAULT_PORT);
             assert_eq!(found, Some((host.into(), port)), "{text}");

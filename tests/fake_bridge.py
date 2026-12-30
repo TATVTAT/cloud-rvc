@@ -48,6 +48,14 @@ def commands():
             return
 
 
+def reinstalled():
+    """应用重新安装后，规则对它不再有效。"""
+    began = time.time()
+    while not (file := folder / "reinstalled").exists() or file.stat().st_mtime < began:
+        time.sleep(0.05)
+    send(b"U")
+
+
 def notice():
     """把通知内容写入文件，从文件读取要点击的按钮。"""
     if (folder / "refuse-notice").exists():
@@ -84,6 +92,7 @@ def main():
     (folder / f"{os.getpid()}.args").write_text(" ".join(sys.argv[1:]))
     text(b"S", "registered")
     threading.Thread(target=commands, daemon=True).start()
+    threading.Thread(target=reinstalled, daemon=True).start()
     start, n = time.monotonic(), 0
     with open(folder / f"{os.getpid()}.pcm", "ab", buffering=0) as heard:
         while True:

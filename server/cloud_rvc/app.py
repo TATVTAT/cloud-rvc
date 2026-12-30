@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import errno
 import hmac
 import ipaddress
 import json
@@ -222,8 +223,13 @@ async def upload(request: web.Request) -> web.Response:
         if target.exists():
             raise ValueError("同名文件已存在")
         partial.rename(target)
+    except OSError as exc:
+        log.error("upload failed: %s", exc)
+        raise ValueError("服务器磁盘空间不足" if exc.errno in (errno.ENOSPC, errno.EDQUOT)
+                         else f"服务器无法保存文件：{exc.strerror}") from exc
     finally:
-        partial.unlink(missing_ok=True)
+        with contextlib.suppress(OSError):
+            partial.unlink(missing_ok=True)
     return web.json_response({"ok": True, "name": target.name})
 
 

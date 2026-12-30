@@ -19,7 +19,7 @@
 
 cloud-rvc 在自备的 NVIDIA 显卡服务器上运行 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 实时变声。客户端采集麦克风音频并发送至服务端，再接收变声后的音频。音频优先使用 QUIC 传输，UDP 不可用时改用 WebSocket。连接中断或推理出错时输出静音，不输出原声。
 
-`.pth` 和 `.index` 模型通过客户端上传和切换。多个客户端可同时使用同一台服务器，模型和参数各自独立。当前为测试版。
+`.pth` 和 `.index` 模型通过客户端上传和切换。多个客户端可同时使用同一台服务器，模型和参数各自独立。
 
 ## 延迟
 
@@ -53,7 +53,7 @@ cloud-rvc start             # 启动，停止和重启为 stop、restart
 cloud-rvc logs -f           # 查看日志
 cloud-rvc password          # 查看密码，添加 --reset 重新生成
 cloud-rvc update            # 更新
-cloud-rvc uninstall         # 卸载，保留密码和模型
+cloud-rvc uninstall         # 卸载，同时删除配置、密码和模型
 ```
 
 ### AutoDL
@@ -78,6 +78,8 @@ docker compose logs
 docker compose exec cloud-rvc password
 # 更新
 docker compose pull && docker compose up -d
+# 卸载，同时删除密码，模型需手动删除
+docker compose down -v --rmi all
 ```
 
 ### 配置

@@ -31,7 +31,7 @@ class Session:
         self.seat = None
         self.keep = False  # 结束后是否保留名额
         self.blocks = self.muted_blocks = 0
-        self._queue: deque[tuple[np.ndarray | None, int, int]] = deque()
+        self._queue: deque[tuple[np.ndarray | None, int, int]] = deque(maxlen=MAX_QUEUE)
         self._wake = asyncio.Event()
         self._seq = 0
         self._was_muted = True
@@ -157,9 +157,7 @@ class Session:
                 held = [whole] if len(whole) else []
 
     def _enqueue(self, block: np.ndarray, ts: int) -> None:
-        if len(self._queue) >= MAX_QUEUE:
-            raise P.ProtocolError("发送速度超过实时")
-        self._queue.append((block, len(block), ts))
+        self._queue.append((block, len(block), ts))  # 过长时丢弃最旧的
         waiting = [i for i, item in enumerate(self._queue) if item[0] is not None]
         if len(waiting) > self._backlog_limit():
             i = waiting[0]

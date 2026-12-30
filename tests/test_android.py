@@ -227,6 +227,52 @@ def test_refused_by_the_system(server, phone):
     assert (phone.folder / "mute").read_text() == "off"
 
 
+def test_start_restores_the_system_microphone(server, phone):
+    phone.login(server())
+    phone("start")
+    (phone.folder / "refuse").touch()
+    for pid in phone.bridges():
+        kill(pid)
+    phone.wait(lambda s: s["audio_error"] and "失效" in s["audio_error"])
+    assert "拒绝" in phone("start")["error"]
+    assert not phone("status")["converting"]
+    (phone.folder / "refuse").unlink()
+    assert phone("start") is None
+    phone.ready()
+    assert (phone.folder / "mute").read_text() == "off"
+
+
+def test_reinstalled_app(server, phone):
+    phone.login(server())
+    phone("start")
+    phone.ready()
+    old = phone.bridges()
+    (phone.folder / "refuse").touch()
+    (phone.folder / "reinstalled").touch()
+    phone.wait(lambda s: s["audio_error"] and "部分应用未替换麦克风" in s["audio_error"])
+    assert phone.bridges() == old
+    (phone.folder / "refuse").unlink()
+    phone.wait(lambda s: not s["audio_error"])
+    assert not set(old) & set(phone.bridges())
+    assert all((phone.folder / f"{pid}.quit").exists() for pid in old)
+    phone.ready()
+
+
+def test_refused_after_choosing_another_app(server, phone):
+    phone.login(server())
+    phone("start")
+    (phone.folder / "refuse").touch()
+    both = {"apps": ["com.example.chat", "com.example.new"], "settings": {}}
+    assert "拒绝" in phone("set_config", config=both)["error"]
+    assert "部分应用未替换麦克风" in phone("status")["audio_error"]
+    phone("set_config", config={**both, "apps": ["com.example.chat"]})  # 取消选择
+    assert not phone("status")["audio_error"]
+    assert "拒绝" in phone("set_config", config=both)["error"]
+    (phone.folder / "refuse").unlink()
+    phone.wait(lambda s: not s["audio_error"])
+    assert all("com.example.new" in (phone.folder / f"{pid}.args").read_text() for pid in phone.bridges())
+
+
 def test_new_password_keeps_silence(server, phone):
     s = server()
     phone.login(s)

@@ -1,3 +1,4 @@
+import asyncio
 import pickle
 import zipfile
 
@@ -90,6 +91,40 @@ def test_model_matching(tmp_path):
     for bad in ("../secret.pth", "nope.pth", str(tmp_path / "alice.pth")):
         with pytest.raises(ValueError):
             store.path(bad)
+
+
+def test_similar_names_are_not_mixed_up(tmp_path):
+    store = ModelStore(tmp_path)
+    prefix = "added_IVF256_Flat_nprobe_1_"
+    for name in ("1", "v2", "flat", "girl", "girl2", "my-voice", "boy_v2", "甲", "dog"):
+        (tmp_path / f"{name}.pth").write_bytes(b"x")
+    for name in ("girl2_v2", "my_voice_v2", "boy_v2", "甲乙_v2", "old_dog_v2", "dog_v1"):
+        (tmp_path / f"{prefix}{name}.index").write_bytes(b"x")
+    found = {name.removesuffix(".pth"): store.match_index(name)[0] for name in store.models()}
+    assert {name: index.removeprefix(prefix) for name, index in found.items() if index} == {
+        "girl2": "girl2_v2.index", "my-voice": "my_voice_v2.index", "boy_v2": "boy_v2.index", "dog": "dog_v1.index"}
+
+
+def test_unreadable_index_does_not_break_the_list(tmp_path, monkeypatch):
+    def refuse(path, *args):
+        raise PermissionError(13, "Permission denied")
+
+    (tmp_path / "x.index").write_bytes(index(256))
+    monkeypatch.setattr("cloud_rvc.models.open", refuse, raising=False)
+    assert ModelStore(tmp_path).listing() == [{"name": "x.index", "size": 12, "version": ""}]
+
+
+def test_entering_while_the_engine_exits(tmp_path):
+    async def go():
+        seats = Seats(Settings(tmp_path), ModelStore(tmp_path / "models"), 1, fake=True)
+        seat = seats.enter("a")
+        seat.engine.state = "ready"  # 进程已经退出，状态还没有更新
+        seats.leave(seat, keep=True)
+        assert seats.enter("a") is seat
+        seat.engine.set_params({})
+        await seats.close()
+
+    asyncio.run(go())
 
 
 @pytest.mark.parametrize("name", ["", ".pth", "trained_a.index", "a.exe", "a:b.pth", "a\0.pth", "alice.pth"])

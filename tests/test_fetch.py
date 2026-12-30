@@ -25,7 +25,7 @@ def test_code_falls_back(monkeypatch):
     }
     asked = []
 
-    def get(url):
+    def get(url, attempt=0):
         asked.append(url)
         site, _, path = url.partition("/gh/")
         if site != "https://cdn.jsdelivr.net":

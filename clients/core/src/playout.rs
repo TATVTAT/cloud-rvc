@@ -11,9 +11,11 @@ const SPARE: i64 = ms(40);
 /// 余量的范围，从正常到达的时间算起。
 const LEAST: i64 = ms(60);
 const MOST: i64 = ms(400);
-/// 到达时间保留多久，每次断音后延长。
+/// 到达时间保留多久，再次断音后延长。
 const WATCH: i64 = ms(60_000);
-const LONGEST_WATCH: i64 = ms(540_000);
+const LONGEST_WATCH: i64 = ms(240_000);
+/// 相隔不到这么久的断音视为同一次卡顿。
+const HICCUP: i64 = ms(10_000);
 /// 声音持续偏晚这么久，说明采集中断过或网络变慢，不是短暂停顿。
 const BEHIND: i64 = ms(500);
 
@@ -44,6 +46,8 @@ pub struct Playout {
     arrivals: VecDeque<[i64; 3]>,
     burst: i64,
     watch: i64,
+    /// 上次断音的时间。
+    dropped: Option<i64>,
     /// 每一块都有声音晚于允许的最大值：[开始时间, 最近一次]。
     behind: Option<[i64; 2]>,
     /// 预计的停顿时间，按它预留余量到 `expires` 为止。
@@ -66,6 +70,7 @@ impl Default for Playout {
             arrivals: VecDeque::new(),
             burst: 0,
             watch: WATCH,
+            dropped: None,
             behind: None,
             stall: None,
             expires: 0,
@@ -215,7 +220,10 @@ impl Playout {
             if !self.chunks.is_empty() {
                 return;
             }
-            self.watch = (self.watch * 3).min(LONGEST_WATCH);
+            if self.dropped.is_none_or(|at| self.clock - at > HICCUP) {
+                self.watch = (self.watch * 2).min(LONGEST_WATCH);
+            }
+            self.dropped = Some(self.clock);
         }
     }
 
@@ -408,6 +416,22 @@ mod tests {
         let late = |n| if n % 800 == 799 { 250 } else { 0 };
         play(&mut p, 0..3200, late, pause);
         assert_eq!(p.underruns, 1);
+    }
+
+    #[test]
+    fn one_hiccup_raises_the_delay_only_for_a_while() {
+        let mut p = Playout::default();
+        let pause = |n| if n % 20 < 4 { 10 } else { 9000 };
+        let begin = play(&mut p, 0..100, |_| 0, pause);
+        // 几秒内连续卡顿四次
+        let late = |n| match n {
+            110 | 130 | 150 | 170 => 300 + 10 * (n as usize - 110),
+            _ => 0,
+        };
+        let raised = play(&mut p, 100..600, late, pause);
+        assert!(raised > begin + 200, "{begin} {raised}");
+        let after = play(&mut p, 600..1600, |_| 0, pause);
+        assert!(after <= begin + 20, "{begin} {after}");
     }
 
     #[test]

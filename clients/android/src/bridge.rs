@@ -20,6 +20,8 @@ pub struct State {
     pub error: Option<String>,
     /// 正在使用；备用进程只输出静音。
     pub active: bool,
+    /// 应用重新安装过，规则对它不再有效。
+    pub outdated: bool,
 }
 
 pub struct Bridge {
@@ -198,6 +200,7 @@ fn relay(
                 message.extend(pcm.iter().flat_map(|s| s.to_le_bytes()));
                 lock(stdin).write_all(&message)?;
             }
+            b'U' => lock(state).outdated = true,
             b'S' | b'E' => {
                 let mut length = [0u8; 2];
                 stdout.read_exact(&mut length)?;

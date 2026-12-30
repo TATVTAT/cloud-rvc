@@ -23,7 +23,7 @@ usage() {
   password          查看密码
   password --reset  重新生成密码
   update            更新
-  uninstall         卸载，保留密码和模型
+  uninstall         卸载，同时删除配置、密码和模型
 
 配置文件：$CONF
 EOF
@@ -50,11 +50,11 @@ port() {
 
 # 以普通用户运行服务端程序
 run() {
-  mkdir -p "$DATA/cache"
+  mkdir -p "$DATA/cache/tmp"
   chown -R cloud-rvc:cloud-rvc "$DATA"
   PASSWORD=$(conf PASSWORD)
   MAX_CLIENTS=$(conf MAX_CLIENTS)
-  export PASSWORD MAX_CLIENTS HOME=$DATA/cache NUMBA_CACHE_DIR=$DATA/cache/numba PYTHONPATH=$LIB/current PYTHONUNBUFFERED=1
+  export PASSWORD MAX_CLIENTS HOME=$DATA/cache TMPDIR=$DATA/cache/tmp NUMBA_CACHE_DIR=$DATA/cache/numba PYTHONPATH=$LIB/current PYTHONUNBUFFERED=1
   export CLOUD_RVC_DATA=$DATA/data CLOUD_RVC_MODELS=$DATA/models CLOUD_RVC_RVC_ROOT=$LIB/current/rvc
   unset PYTHONHOME LD_LIBRARY_PATH
   cd /
@@ -143,28 +143,44 @@ logs() {
   if systemd; then journalctl -u cloud-rvc -o cat "$@"; else tail "$@" "$LOG"; fi
 }
 
+# 测试版（如 1.0.0-beta.1）低于正式版
+newer() { [ "$(printf '%s\n' "$1" "$2" | tr - '~' | sort -V | tail -n 1)" != "$(tr - '~' <<< "$2")" ]; }
+
 update() {
-  local script
+  local script latest
   script=$(curl -fsSL -m 15 https://raw.githubusercontent.com/TATVTAT/cloud-rvc/main/install.sh ||
     curl -fsSL -m 30 https://cdn.jsdelivr.net/gh/TATVTAT/cloud-rvc@main/install.sh) ||
     die "下载失败，请检查网络"
-  if grep -qx "VERSION=$(version)" <<< "$script"; then
-    echo "已是最新版本 $(version)"
-  else
+  latest=$(sed -n 's/^VERSION=//p' <<< "$script")
+  # 镜像的缓存可能早于已安装的版本
+  if newer "$latest" "$(version)"; then
     bash -c "$script"
+  else
+    echo "已是最新版本 $(version)"
   fi
 }
 
 uninstall() {
-  stop
+  local answer=${1:-}
+  if [ "$answer" != -y ]; then
+    echo "将删除 cloud-rvc 及其配置、密码和 $DATA/models 中的全部模型，无法恢复。"
+    read -rp "是否继续？[y/N] " answer || die "无法读取输入，请运行 cloud-rvc uninstall -y"
+    [[ $answer == [yY]* ]] || { echo "已取消"; return 1; }
+  fi
+  mkdir -p "$LIB"
+  exec 9> "$LIB/.lock"
+  flock -n 9 || die "安装程序正在运行"
+  stop || true
   if systemd; then
-    systemctl disable --quiet cloud-rvc
+    systemctl disable --quiet cloud-rvc || true
     rm -f "$UNIT"
     systemctl daemon-reload
+    systemctl reset-failed cloud-rvc 2> /dev/null || true
   fi
-  rm -rf "$LIB" "$DATA/cache" "$LOG" "$LOCK" "$PID" "$COMMAND"
+  rm -rf "$LIB" "$DATA" "$CONF" "$LOG" "$LOCK" "$PID" "$COMMAND"
   userdel cloud-rvc 2> /dev/null || true
-  echo "已卸载。密码和模型保留在 $DATA，不再需要时可手动删除。"
+  groupdel cloud-rvc 2> /dev/null || true
+  echo "已卸载"
 }
 
 main() {
@@ -180,8 +196,8 @@ main() {
     restart) check_conf; stop; start ;;
     logs) [ $# -gt 0 ] || set -- -n 100; logs "$@" ;;
     password) run password "$@" ;;
-    serve) run serve --port "$(port)" ;;
-    *) "$command" ;;
+    serve) rm -rf "$DATA/cache/tmp"; run serve --port "$(port)" ;;
+    *) "$command" "$@" ;;
   esac
 }
 

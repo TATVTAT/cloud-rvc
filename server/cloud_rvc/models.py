@@ -12,8 +12,11 @@ SUFFIXES = {".pth", ".index"}
 
 def index_version(path: Path) -> str:
     """索引适用的模型格式，无法识别时返回空。"""
-    with open(path, "rb") as handle:
-        header = handle.read(8)  # faiss 文件头：4 字节类型，4 字节维度
+    try:
+        with open(path, "rb") as handle:
+            header = handle.read(8)  # faiss 文件头：4 字节类型，4 字节维度
+    except OSError:
+        return ""
     size = int.from_bytes(header[4:8], "little") if len(header) == 8 else 0
     return {256: "v1", 768: "v2"}.get(size, "")
 
@@ -52,8 +55,21 @@ def _saved_version(handle) -> str:
     return "v1"
 
 
-def _norm(text: str) -> str:
-    return re.sub(r"[\W_]+", "", text.lower())
+def _words(text: str) -> list[str]:
+    return re.findall(r"[^\W_]+", text.lower())
+
+
+def _likeness(model: str, index: str) -> int:
+    """2 为名称相同，1 为索引的名称包含模型的名称，0 为不对应。"""
+    # RVC 训练出的索引名为 added_IVF256_Flat_nprobe_1_名称_v2
+    name = re.sub(r"^added_IVF\d+_Flat_nprobe_\d+_", "", Path(index).stem, flags=re.IGNORECASE)
+    wanted, full = _words(Path(model).stem), _words(name)
+    bare = full[:-1] if full[1:] and full[-1] in ("v1", "v2") else full
+    if not wanted:
+        return 0
+    if "".join(wanted) in ("".join(full), "".join(bare)):
+        return 2
+    return int(f" {' '.join(wanted)} " in f" {' '.join(bare)} ")
 
 
 class ModelStore:
@@ -97,16 +113,18 @@ class ModelStore:
 
     def match_index(self, model: str) -> tuple[str, str]:
         """查找模型对应的索引，返回可用的，以及名称对应但格式不符的，没有时为空。"""
-        folder, stem = Path(model).parent, _norm(Path(model).stem)
-        near = [n for n in self.indexes() if Path(n).parent == folder]
-        named = [n for n in near if stem and stem in _norm(Path(n).stem)]
+        folder = Path(model).parent
+        near = {n: _likeness(model, n) for n in self.indexes() if Path(n).parent == folder}
+        named = [n for n, likeness in near.items() if likeness]
         if not named and folder != Path(".") and len(near) == 1:
-            named = near if sum(Path(n).parent == folder for n in self.models()) == 1 else []
+            named = list(near) if sum(Path(n).parent == folder for n in self.models()) == 1 else []
         version = self.version(model)
         usable = [n for n in named if not version or self.version(n) in ("", version)]
-        if usable:
-            return min(usable, key=len), ""
-        return "", min(named, key=len, default="")
+
+        def best(names):
+            return max(names, key=lambda n: (near[n], -len(n)), default="")
+
+        return best(usable), "" if usable else best(named)
 
     def path(self, name: str) -> Path:
         if name not in self._files(".pth") and name not in self._files(".index"):

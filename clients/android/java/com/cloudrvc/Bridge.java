@@ -17,6 +17,7 @@ import android.media.AudioRecordingConfiguration;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
 import android.os.Build;
+import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
 import android.view.accessibility.AccessibilityManager;
@@ -46,6 +47,7 @@ import java.util.concurrent.TimeUnit;
  * 输出：M + 1920 字节         麦克风的一帧
  *       P                     请求下一帧
  *       S/E + u16 长度 + 文字  状态或错误
+ *       U                     所选应用重新安装过，规则需要重建
  * 输入：F + 1920 字节         要播放的一帧
  *       A / I                 打开或关闭麦克风
  *       Q                     退出
@@ -78,8 +80,13 @@ public final class Bridge {
                     break;
                 case "notice":
                     context = context(Process.myUid(), "android");
+                    exitWithSystem();
                     System.setOut(new PrintStream(out, true, "UTF-8"));
                     Notice.run();
+                    System.exit(0);
+                    break;
+                case "forget":
+                    Notice.forget();
                     System.exit(0);
                     break;
                 default:
@@ -96,6 +103,7 @@ public final class Bridge {
     static void run(int uid, String[] packages) throws Exception {
         if (Process.myUid() != uid) throw new IllegalStateException("切换 UID 失败");
         context = context(uid);
+        exitWithSystem();
         Set<Integer> targets = uids(packages);
         if (targets.isEmpty()) throw new IllegalStateException("所选应用未安装");
         if (Build.VERSION.SDK_INT < 33) throw new IllegalStateException("需要 Android 13 或更高版本");
@@ -129,7 +137,23 @@ public final class Bridge {
         thread("play", () -> play(policy, policyType, mix, mixType, format));
         thread("record", Bridge::record);
         thread("stdin", Bridge::readCommands);
+        thread("apps", () -> {
+            // 规则按 UID 生效，应用重新安装或新建双开后 UID 会变化
+            do pause(2000); while (targets.containsAll(uids(packages)));
+            signal('U');
+        });
         Looper.loop();
+    }
+
+    /** 系统界面重启后规则会丢失，本进程随之退出，由 cloud-rvcd 重新启动。 */
+    static void exitWithSystem() throws Exception {
+        IBinder service = (IBinder) Class.forName("android.os.ServiceManager")
+                .getMethod("getService", String.class).invoke(null, Context.AUDIO_SERVICE);
+        if (service == null) throw new IllegalStateException("系统尚未启动完成");
+        service.linkToDeath(() -> {
+            System.err.println("system server died");
+            Runtime.getRuntime().halt(3);
+        }, 0);
     }
 
     // ---- 播放到应用 ----
@@ -351,7 +375,7 @@ public final class Bridge {
     }
 
     /** 包含双开应用。 */
-    static Set<Integer> uids(String[] packages) throws Exception {
+    static Set<Integer> uids(String[] packages) {
         PackageManager manager = context.getPackageManager();
         Set<Integer> users = new LinkedHashSet<>();
         users.add(0);
@@ -360,8 +384,8 @@ public final class Bridge {
             for (Object user : (List<?>) service.getClass().getMethod("getUsers").invoke(service)) {
                 users.add(user.getClass().getField("id").getInt(user));
             }
-        } catch (Exception e) {
-            System.err.println("only the main user: " + describe(e));
+        } catch (Exception onlyMainUser) {
+            // 无法读取用户列表，只处理主用户
         }
         Set<Integer> found = new LinkedHashSet<>();
         for (String name : packages) {
@@ -407,7 +431,7 @@ public final class Bridge {
         target.getClass().getMethod(method, type).invoke(target, value);
     }
 
-    static void signal(char kind) throws IOException {
+    static void signal(char kind) {
         synchronized (out) {
             try {
                 out.write(kind);

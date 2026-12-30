@@ -71,12 +71,16 @@ class Engine:
 
     def set_params(self, params: dict) -> None:
         self.params = dict(params)
-        if self.state == "ready":
-            self._send(ipc.pack_json({"op": "params", "params": self.params}))
+        self._tell({"op": "params", "params": self.params})
 
     def reset(self) -> None:
+        self._tell({"op": "reset"})
+
+    def _tell(self, message: dict) -> None:
+        # 进程刚退出时会写入失败，重启后使用新的参数
         if self.state == "ready":
-            self._send(ipc.pack_json({"op": "reset"}))
+            with contextlib.suppress(ConnectionError):
+                self._send(ipc.pack_json(message))
 
     async def process(self, pcm: np.ndarray) -> np.ndarray | None:
         async with self._lock:

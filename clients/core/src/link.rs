@@ -239,6 +239,8 @@ async fn run(shared: &Shared, mut server: Server, name: &str) {
         if quic && !matches!(end, End::Full) {
             let steady = started.elapsed() > Duration::from_secs(300);
             udp = if steady { 1 } else { udp - 1 };
+        } else if udp == 0 && started.elapsed() > Duration::from_secs(60) {
+            udp = 1; // 断线后网络可能已更换，再试一次
         }
         let lost = match end {
             End::Lossy => {

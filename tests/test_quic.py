@@ -99,7 +99,8 @@ def test_without_udp(server, tmp_path):
 
 @client
 def test_leaves_a_lossy_network(server, tmp_path):
-    report, _ = convert(server(), lambda t: t > 6 and random.random() < 0.5, tmp_path, 40)
+    """每次连续丢约 5 个包，总量为一半。"""
+    report, _ = convert(server(), lambda t: t > 6 and t % 0.2 < 0.1, tmp_path, 40)
     assert "over WebSocket" in report
 
 

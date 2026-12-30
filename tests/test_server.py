@@ -134,6 +134,8 @@ def test_files(server):
         # 没有连接时可以删除当前模型
         await call("DELETE", "/v1/files?name=new.pth")
         assert (await call("GET", "/v1/state"))["model"] == ""
+        s.models.rmdir()  # 无法写入
+        assert "服务器无法保存文件" in (await call("POST", "/v1/files?name=x.pth", 400, b"PK"))["error"]
 
     visit(s, body)
 

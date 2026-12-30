@@ -58,8 +58,13 @@ pub struct Worker {
     pair: Option<Pair>,
     converting: bool,
     fatal: Option<Snapshot>,
-    /// 两个进程都已失效且无法恢复。
+    /// 两个进程都已失效，正在重试。
     lost: Option<String>,
+    /// 部分应用没有切换到虚拟麦克风，正在重试。
+    missed: Option<String>,
+    retry: Option<Instant>,
+    /// 上一个 worker 留下的进程，仍在输出静音。
+    orphans: Vec<u32>,
     closing: bool,
     logged: String,
     /// 开始变声的时间，Unix 毫秒。
@@ -79,6 +84,9 @@ pub fn boot() {
         ..Default::default()
     });
 }
+
+/// 替换麦克风失败后重试的间隔。
+const RETRY: Duration = Duration::from_secs(5);
 
 /// 没有替换麦克风，也没有请求时，过这段时间退出。
 fn idle_limit() -> Duration {
@@ -411,7 +419,7 @@ impl Worker {
 
     fn audio_error(&self) -> Option<String> {
         let active = self.pair.as_ref().and_then(|p| p.active.state().error);
-        self.lost.clone().or(active)
+        self.lost.clone().or(self.missed.clone()).or(active)
     }
 
     /// 通知和模块列表显示的内容。
@@ -485,12 +493,15 @@ impl Worker {
                 client.set(self.config.settings.clone());
             }
         }
-        if old.apps != self.config.apps && self.pair.is_some() {
-            if self.config.apps.is_empty() {
-                self.release();
-            } else {
-                self.hold()?;
-            }
+        if self.pair.is_none() {
+            return Ok(());
+        }
+        if self.config.apps.is_empty() {
+            self.release();
+        } else if self.outdated() {
+            self.hold()?;
+        } else {
+            self.missed = None;
         }
         Ok(())
     }
@@ -504,13 +515,9 @@ impl Worker {
             return Err("请选择应用".into());
         }
         *lock(&self.source) = None;
-        (self.fatal, self.lost) = (None, None);
+        (self.converting, self.fatal) = (false, None);
         // 先切换到虚拟麦克风，再连接服务器。
-        if self
-            .pair
-            .as_ref()
-            .is_none_or(|p| p.apps != self.config.apps)
-        {
+        if self.pair.is_none() || self.lost.is_some() || self.outdated() {
             self.hold()?;
         }
         let client = Client::start(server, self.config.settings.clone(), "android")
@@ -558,11 +565,23 @@ impl Worker {
         control::clear_log().map_err(|e| format!("无法清空日志：{e}"))
     }
 
+    /// 所选应用与已切换的不同，或应用重新安装过。
+    fn outdated(&self) -> bool {
+        let same = |p: &Pair| p.apps == self.config.apps && !p.active.state().outdated;
+        self.pair.as_ref().is_some_and(|p| !same(p))
+    }
+
     /// 先启动新进程再结束旧进程，中间不会恢复真实麦克风。
     fn hold(&mut self) -> Result<(), String> {
         let apps = self.config.apps.clone();
         control::log(format!("microphone for {}", apps.join(", ")));
-        let active = Bridge::spawn(&apps, &self.source)?;
+        let active = Bridge::spawn(&apps, &self.source).inspect_err(|e| {
+            self.retry = Some(Instant::now() + RETRY);
+            if self.pair.is_some() {
+                self.missed = Some(format!("部分应用未替换麦克风，重试中（{e}）"));
+                self.changed();
+            }
+        })?;
         let standby = Bridge::spawn(&apps, &self.source)
             .map_err(|e| control::log(format!("standby: {e}")))
             .ok();
@@ -575,8 +594,18 @@ impl Worker {
             old.standby.into_iter().for_each(Bridge::quit);
             old.active.quit();
         }
+        self.recovered();
         self.remember();
         Ok(())
+    }
+
+    /// 替换已生效，或已恢复真实麦克风。
+    fn recovered(&mut self) {
+        self.missed = None;
+        self.orphans.drain(..).for_each(kill);
+        if self.lost.take().is_some() {
+            let _ = java(0, &["mute", "off"]).status();
+        }
     }
 
     fn release(&mut self) {
@@ -585,9 +614,7 @@ impl Worker {
             pair.standby.into_iter().for_each(Bridge::quit);
             pair.active.quit();
         }
-        if self.lost.take().is_some() {
-            let _ = java(0, &["mute", "off"]).status();
-        }
+        self.recovered();
         self.converting = false;
         self.remember();
     }
@@ -623,9 +650,7 @@ impl Worker {
                     Ok(fresh) => {
                         fresh.listen(self.converting);
                         pair.active = fresh;
-                        if self.lost.take().is_some() {
-                            let _ = java(0, &["mute", "off"]).status();
-                        }
+                        self.recovered();
                     }
                     Err(e) => {
                         if self.lost.is_none() {
@@ -649,6 +674,9 @@ impl Worker {
                 .ok();
             self.remember();
         }
+        if self.outdated() && self.retry.is_none_or(|at| Instant::now() >= at) {
+            let _ = self.hold();
+        }
     }
 
     fn remember(&self) {
@@ -658,6 +686,7 @@ impl Worker {
             .iter()
             .flat_map(|p| p.standby.iter().chain([&p.active]))
             .map(Bridge::id)
+            .chain(self.orphans.iter().copied())
             .collect();
         let _ = save(
             "session.json",
@@ -683,8 +712,9 @@ impl Worker {
         } else {
             self.hold()
         };
+        self.orphans = old.bridges;
         match result {
-            Ok(()) => old.bridges.into_iter().for_each(kill),
+            Ok(()) => self.recovered(),
             // 保留旧进程，继续输出静音。
             Err(e) => self.lost = Some(e),
         }

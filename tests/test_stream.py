@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from cloud_rvc import protocol as P
+from cloud_rvc.codec import Encoder
 from cloud_rvc.settings import Secrets
 
 from stream_client import Rejected, StreamClient, read_audio, run_file, write_wav
@@ -345,6 +346,32 @@ def test_new_password_disconnects_the_client(server):
 
     s = server()
     asyncio.run(go())
+
+
+def test_long_burst_keeps_the_connection(server):
+    """采样长度很小时，网络停顿后一次到达几百块。"""
+    s = server()
+
+    async def go():
+        got, ready = [], asyncio.Event()
+        c = StreamClient(s.login(), lambda pcm, ts, muted: got.append((ts, muted)),
+                         settings={"params": {"block_ms": 20}, "model": "voice.pth"},
+                         on_state=lambda k, i: ready.set() if i.get("engine") == "ready" else None)
+        task = asyncio.create_task(c.run())
+        await asyncio.wait_for(ready.wait(), 20)
+        encoder = Encoder("opus")
+        for i in range(400):
+            await c.ws.send_bytes(P.pack_audio(i, i * P.FRAME, encoder.encode(np.zeros(P.FRAME, np.float32))))
+        end = time.monotonic() + 10
+        while (not got or got[-1][0] < 399 * P.FRAME) and time.monotonic() < end and not task.done():
+            await asyncio.sleep(0.05)
+        assert not task.done(), task.exception()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return got
+
+    got = asyncio.run(go())
+    assert got[-1] == (399 * P.FRAME, False)
 
 
 def test_network_burst_is_not_muted(server):

@@ -44,9 +44,10 @@ class DownloadError(Exception):
     pass
 
 
-def get(url: str) -> bytes:
-    """无法连接，或连续 15 秒低于 100 KB/s 时抛出 DownloadError。"""
-    limits = ["--connect-timeout", "10", "--speed-limit", "100000", "--speed-time", "15"]
+def get(url: str, attempt: int = 0) -> bytes:
+    """无法连接，或连续 15 秒低于 100 KB/s 时抛出 DownloadError，之后逐次放宽。"""
+    slowest = 100_000 // (attempt + 1) ** 2
+    limits = ["--connect-timeout", "10", "--speed-limit", str(slowest), "--speed-time", "15"]
     result = subprocess.run(["curl", "-fsSL", *limits, url], capture_output=True)
     if result.returncode:
         raise DownloadError(f"{url}：{result.stderr.decode(errors='replace').strip()}")
@@ -60,7 +61,7 @@ def download(urls: list[str], sha256: str = "", rounds: int = 4) -> bytes:
         time.sleep(3 * attempt)
         for url in sorted(urls, key=lambda u: urlsplit(u).netloc in unreachable):
             try:
-                data = get(url)
+                data = get(url, attempt)
                 if sha256 and hashlib.sha256(data).hexdigest() != sha256:
                     raise DownloadError(f"{url}：校验值不一致")
                 return data

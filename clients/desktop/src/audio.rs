@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{sleep, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use cloud_rvc_core::{Client, FRAME, RATE};
 use serde::Serialize;
@@ -153,12 +153,38 @@ fn describe(is_input: bool, e: &WasapiError) -> String {
     format!("{what}不可用（{e}）{hint}")
 }
 
-fn open(id: &str, input: bool) -> Result<wasapi::AudioClient, WasapiError> {
+/// 选择“系统默认”时，检查默认设备是否已更换，如插入了耳机。
+struct Follow {
+    input: bool,
+    /// 正在使用的默认设备，指定了设备时为 None。
+    current: Option<String>,
+    checked: Instant,
+}
+
+impl Follow {
+    fn moved(&mut self) -> bool {
+        let Some(current) = &self.current else {
+            return false;
+        };
+        if self.checked.elapsed() < Duration::from_secs(1) {
+            return false;
+        }
+        self.checked = Instant::now();
+        let now = DeviceEnumerator::new()
+            .and_then(|all| all.get_default_device(direction(self.input)))
+            .and_then(|device| device.get_id());
+        now.is_ok_and(|id| id != *current)
+    }
+}
+
+fn open(id: &str, input: bool) -> Result<(wasapi::AudioClient, Follow), WasapiError> {
     let all = DeviceEnumerator::new()?;
-    let device: Device = if id.is_empty() {
-        all.get_default_device(direction(input))?
+    let (device, current): (Device, _) = if id.is_empty() {
+        let device = all.get_default_device(direction(input))?;
+        let current = device.get_id()?;
+        (device, Some(current))
     } else {
-        all.get_device(id)?
+        (all.get_device(id)?, None)
     };
     let mut client = device.get_iaudioclient()?;
     // 由 Windows 转换为设备的格式。
@@ -168,11 +194,16 @@ fn open(id: &str, input: bool) -> Result<wasapi::AudioClient, WasapiError> {
         buffer_duration_hns: BUFFER_HNS,
     };
     client.initialize_client(&format, direction(input), mode, None)?;
-    Ok(client)
+    let follow = Follow {
+        input,
+        current,
+        checked: Instant::now(),
+    };
+    Ok((client, follow))
 }
 
 fn capture(shared: &Shared, client: &Client, id: &str) -> Result<(), WasapiError> {
-    let device = open(id, true)?;
+    let (device, mut follow) = open(id, true)?;
     let event = device.set_get_eventhandle()?;
     let reader = device.get_audiocaptureclient()?;
     device.start_stream()?;
@@ -180,7 +211,8 @@ fn capture(shared: &Shared, client: &Client, id: &str) -> Result<(), WasapiError
     let mut bytes = Vec::new();
     let mut pcm: Vec<i16> = Vec::with_capacity(4 * FRAME);
     let mut quiet = 0;
-    while !shared.stop.load(Ordering::Relaxed) {
+    // 默认设备更换后返回，由调用者重新打开
+    while !shared.stop.load(Ordering::Relaxed) && !follow.moved() {
         match event.wait_for_event(200) {
             Ok(()) => quiet = 0,
             Err(e) if quiet >= 10 => return Err(e),
@@ -207,7 +239,7 @@ fn capture(shared: &Shared, client: &Client, id: &str) -> Result<(), WasapiError
 }
 
 fn render(shared: &Shared, client: &Client, id: &str) -> Result<(), WasapiError> {
-    let device = open(id, false)?;
+    let (device, mut follow) = open(id, false)?;
     let event = device.set_get_eventhandle()?;
     let writer = device.get_audiorenderclient()?;
     let mut pcm = Vec::new();
@@ -221,7 +253,7 @@ fn render(shared: &Shared, client: &Client, id: &str) -> Result<(), WasapiError>
     device.start_stream()?;
     shared.error(false, None);
     let mut quiet = 0;
-    while !shared.stop.load(Ordering::Relaxed) {
+    while !shared.stop.load(Ordering::Relaxed) && !follow.moved() {
         match event.wait_for_event(200) {
             Ok(()) => quiet = 0,
             Err(e) if quiet >= 10 => return Err(e),
