@@ -76,12 +76,19 @@ public final class Bridge {
                     audio().setMicrophoneMute(args[1].equals("on"));
                     System.exit(0);
                     break;
+                case "notice":
+                    context = context(Process.myUid(), "android");
+                    System.setOut(new PrintStream(out, true, "UTF-8"));
+                    Notice.run();
+                    System.exit(0);
+                    break;
                 default:
                     run(Integer.parseInt(args[1]), args[2].split(","));
             }
         } catch (Throwable e) {
             e.printStackTrace();
-            send('E', describe(e));
+            if (args[0].equals("notice")) System.out.println("error " + describe(e));
+            else send('E', describe(e));
             System.exit(2);
         }
     }
@@ -234,6 +241,7 @@ public final class Bridge {
                 mic.startRecording();
                 if (mic.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IOException("麦克风无法启动");
                 boolean told = false;
+                int silenced = 0;
                 for (int n = 1; recording && !quit; n++) {
                     for (int have = 0; have < BYTES; ) {
                         int got = mic.read(message, 1 + have, BYTES - have);
@@ -243,19 +251,20 @@ public final class Bridge {
                     synchronized (out) {
                         out.write(message);
                     }
-                    if (n % 50 == 0) {
+                    if (n % 10 == 0) {
                         AudioRecordingConfiguration now = mic.getActiveRecordingConfiguration();
-                        boolean is = now != null && now.isClientSilenced();
-                        if (is) {
+                        silenced = now != null && now.isClientSilenced() ? silenced + 1 : 0;
+                        // 无障碍设置变化时系统会重置名单
+                        if (silenced == 1 || n % 250 == 0) shareMicrophone(true);
+                        if (silenced == 4) {
                             // 重新打开后系统会重新判断
                             send('E', "麦克风被系统静音，可能被其他应用占用");
-                            pause(500);
                             break;
                         }
-                        // 无障碍设置变化时系统会重置名单
-                        if (n % 250 == 0) shareMicrophone(true);
-                        if (!told) send('S', "recording");
-                        told = true;
+                        if (!told && silenced == 0 && n >= 50) {
+                            send('S', "recording");
+                            told = true;
+                        }
                     }
                 }
             } catch (Exception e) {
@@ -305,6 +314,10 @@ public final class Bridge {
 
     /** 创建系统 Context，包名与当前用户对应。 */
     static Context context(int uid) throws Exception {
+        return context(uid, uid == 0 ? "root" : SHELL);
+    }
+
+    static Context context(int uid, String name) throws Exception {
         Class<?> threads = Class.forName("android.app.ActivityThread");
         Constructor<?> constructor = threads.getDeclaredConstructor();
         constructor.setAccessible(true);
@@ -321,7 +334,6 @@ public final class Bridge {
             System.err.println("no configuration: " + describe(e));
         }
         Context system = (Context) threads.getMethod("getSystemContext").invoke(thread);
-        String name = uid == 0 ? "root" : SHELL;
         Context result = new ContextWrapper(system) {
             @Override public String getPackageName() { return name; }
             @Override public String getOpPackageName() { return name; }

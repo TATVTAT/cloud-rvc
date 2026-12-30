@@ -7,6 +7,11 @@ for (const part of document.querySelectorAll("[data-only]")) {
 }
 const bottom = document.querySelector("body > footer");
 if (!windows) {
+  // 屏幕较小，每组设置单独一页
+  $("page-voices").append($("voices"));
+  $("page-general").append($("general-part"));
+  $("page-performance").append($("performance-part"));
+  for (const part of document.querySelectorAll(".panes")) part.classList.remove("panes");
   const quit = document.createElement("button");
   Object.assign(quit, { id: "quit", type: "button", textContent: "退出", hidden: true });
   bottom.append(quit, $("toggle"));
@@ -69,21 +74,21 @@ const SLIDERS = [
   ["general", "formant", "性别因子/声线粗细", -2, 2, 0.05, 2, 1],
   ["general", "index_rate", "Index Rate", 0, 1, 0.01, 2, 1],
   ["general", "rms_mix", "响度因子", 0, 1, 0.01, 2, 1],
-  ["performance", "block_ms", "采样长度", 0.1, 1, 0.02, 2, 1000],
-  ["performance", "crossfade_ms", "淡入淡出长度", 0.02, 0.15, 0.01, 2, 1000],
-  ["performance", "extra_ms", "额外推理时长", 0.5, 5, 0.1, 1, 1000],
+  ["performance", "block_ms", "采样长度", 0.02, 1.5, 0.01, 2, 1000],
+  ["performance", "crossfade_ms", "淡入淡出长度", 0.01, 0.15, 0.01, 2, 1000],
+  ["performance", "extra_ms", "额外推理时长", 0.05, 5, 0.01, 2, 1000],
 ];
 // server：最近的服务端信息。online：null 表示尚未查询
 let page = "", server = null, online = null, now = {}, busy = false, running = false, managing = false;
 // offline：离线的原因。stopped：服务未运行，仅 SSH 登录时可知。failure：启动失败的原因
 let offline = "", stopped = false, failure = "";
 
-const calm = matchMedia("(prefers-reduced-motion: reduce)");
+const calm = matchMedia("(prefers-reduced-motion: reduce)"), EASE = "cubic-bezier(.2, 0, 0, 1)";
 /** 播放一次动画，再次调用时替换上一次。 */
 function play(element, frames, duration = 200) {
   if (calm.matches) return Promise.resolve();
   for (const old of element.getAnimations()) if (old.id === "play") old.cancel();
-  const { finished } = element.animate(frames, { duration, easing: "cubic-bezier(.2, 0, 0, 1)", id: "play" });
+  const { finished } = element.animate(frames, { duration, easing: EASE, id: "play" });
   // 页面不可见时动画不会结束
   return Promise.race([finished.catch(() => {}), new Promise((done) => setTimeout(done, duration + 50))]);
 }
@@ -93,7 +98,12 @@ const fadeIn = (element, x = 0, y = 0, duration = 200) => play(element, [
 ], duration);
 
 const make = (tag, text = "", more = {}) => Object.assign(document.createElement(tag), { textContent: text }, more);
-const put = (element, text) => { if (element.textContent !== text) element.textContent = text; };
+/** 更新文字。只改文字节点的内容，替换节点会使浏览器重新计算整页的样式。 */
+const put = (element, text) => {
+  if (element.textContent === text) return;
+  if (element.childNodes.length === 1 && element.firstChild.nodeType === Node.TEXT_NODE) element.firstChild.data = text;
+  else element.textContent = text;
+};
 const drawn = {};
 const changed = (place, value) => {
   const text = JSON.stringify(value), is = drawn[place] !== text;
@@ -117,19 +127,88 @@ const toast = (message) => {
 const hush = () => $("notice").classList.remove("open");
 const act = (fn) => async (...a) => { try { await fn(...a); } catch (error) { if (!askLogin(error)) toast(words(error)); } };
 
-function show(name) {
-  const order = ["connect", "main", "settings"], step = Math.sign(order.indexOf(name) - order.indexOf(page));
+// ---- 页面和返回 ----
+
+// 每打开一层（页面、对话框、下拉框、管理）写入一条历史记录，系统返回键逐层关闭
+const layers = [];
+let moved = Promise.resolve(), ours = null;
+function enter(layer) {
+  const depth = layers.push(layer);
+  moved = moved.then(() => history.pushState(depth, ""));
+}
+/** 由界面关闭一层，连同它上面的各层，并退回相应的记录。 */
+function leave(layer) {
+  const at = layers.indexOf(layer);
+  if (at < 0) return;
+  const closing = layers.splice(at).reverse();
+  moved = moved.then(() => new Promise((done) => {
+    ours = done;
+    history.go(-closing.length);
+    setTimeout(() => { if (ours === done) ours = null; done(); }, 500);
+  }));
+  for (const { close } of closing) close();
+}
+addEventListener("popstate", () => {
+  if (ours) { ours(); ours = null; return; }
+  const depth = history.state ?? 0;
+  if (depth > layers.length) return history.go(layers.length - depth);
+  while (layers.length > depth) layers.pop().close();
+});
+history.replaceState(0, "");
+
+const TITLES = { voices: "加载模型", apps: "录音应用", general: "常规设置", performance: "性能设置", settings: "设置", connect: "更换服务器" };
+const pages = [...document.querySelectorAll("main")];
+/** 手机的子页面，状态带缩为一行。 */
+const small = () => !windows && page !== "main" && layers.length > 0;
+/** step：1 为进入，-1 为返回。 */
+function show(name, step) {
+  const height = $("band").offsetHeight;
   page = name;
-  for (const p of ["connect", "main", "settings"]) $(`page-${p}`).hidden = p !== name;
-  $("back").hidden = name !== "settings";
+  for (const p of pages) p.hidden = p.id !== `page-${name}`;
+  $("band").classList.toggle("small", small());
+  $("title").hidden = !small();
+  $("title").textContent = TITLES[name] ?? "";
+  $("back").hidden = name === "main" || !layers.length || windows && name === "connect";
   $("open-settings").hidden = name !== "main";
   $("toggle").hidden = name === "connect";
-  $("trace").hidden = $("numbers").hidden = name === "connect";
+  $("trace").hidden = $("numbers").hidden = name === "connect" || small();
+  if (name !== "connect") $("password").value = "";
   hush();
   render();
-  if (name === "main") placePill(false);
+  if (name === (windows ? "main" : "voices")) placePill(false);
   recolour();
-  return step && fadeIn($(`page-${name}`), step * 12);
+  if (!step) return;
+  if (small()) fadeIn($("title"), step * 12);
+  if (windows) return fadeIn($(`page-${name}`), step * 12);
+  return fadeIn($(`page-${name}`), step * 12, stretch(height), SLIDE);
+}
+/** 状态带的高度改变后，播放伸缩的过程。返回高度差，页面从这个位置移入。 */
+const SLIDE = 260;
+function stretch(height) {
+  const band = $("band"), gap = height - band.offsetHeight;
+  band.style.setProperty("--gap", `${Math.abs(gap)}px`);
+  band.classList.toggle("grow", gap < 0);
+  if (gap && !calm.matches) {
+    band.animate({ transform: ["scaleY(1)", "scaleY(0)"] }, { duration: SLIDE, easing: EASE, pseudoElement: "::after" });
+  }
+  return gap;
+}
+/** 进入下一级页面，返回时回到当前页面。 */
+function visit(name) {
+  const from = page;
+  enter({ page: true, close: () => show(from, -1) });
+  return show(name, 1);
+}
+/** 关闭所有层，回到连接页或主页。 */
+function home(name) {
+  leave(layers[0]);
+  if (page !== name) show(name, name === "main" ? 1 : -1);
+}
+function popup(dialog) {
+  const layer = { close: () => dialog.close() };
+  dialog.addEventListener("close", () => leave(layer), { once: true });
+  dialog.showModal();
+  enter(layer);
 }
 
 // ---- 控件 ----
@@ -144,12 +223,13 @@ function select(id, list, value, change) {
   button.setAttribute("aria-controls", listbox.id);
   button.setAttribute("aria-labelledby", `${id}-label ${button.id}`);
   popover.dataset.popover = "";
-  if (id === "output") popover.dataset.side = "top"; // 位于窗口底部，向上展开
+  if (id === "output" || !windows) popover.dataset.side = "top"; // 位于底部，向上展开
   popover.setAttribute("aria-hidden", "true");
   listbox.setAttribute("role", "listbox");
   // Basecoat 把空值当作未选择，因此加上前缀
-  listbox.append(...list.map(([v, text]) => {
+  listbox.append(...list.map(([v, text, off]) => {
     const option = make("div", text);
+    if (off) option.setAttribute("aria-disabled", "true");
     option.setAttribute("role", "option");
     option.setAttribute("aria-selected", v === value);
     option.dataset.value = `=${v}`;
@@ -158,6 +238,11 @@ function select(id, list, value, change) {
   popover.append(listbox);
   root.append(button, popover, make("input", "", { type: "hidden", value: `=${value}` }));
   root.addEventListener("change", (event) => event.detail && change(root.value.slice(1)));
+  leave($(id).layer);
+  const layer = $(id).layer = { close: () => root.close(false) };
+  new MutationObserver(() => {
+    if (button.getAttribute("aria-expanded") === "true") enter(layer); else leave(layer);
+  }).observe(button, { attributeFilter: ["aria-expanded"] });
   $(id).replaceChildren(root);
 }
 /** 按住滑块左右拖才改变数值。点击和划过轨道无效，上下滑动时交给页面滚动。 */
@@ -199,6 +284,7 @@ const THUMB = 12, refill = []; // 滑块宽度；refill：按当前设置刷新�
 function buildSliders() { for (const [group, name, title, min, max, step, digits, scale] of SLIDERS) {
   const value = config.settings.params[name] / scale;
   const row = make("div", "", { className: "slider" }), label = make("span", title);
+  row.dataset.param = name;
   const slider = make("input", "", { type: "range", min, max, step, value });
   const number = make("input", "", { type: "number", min, max, step, value: value.toFixed(digits) });
   for (const input of [slider, number]) input.setAttribute("aria-label", title);
@@ -235,37 +321,48 @@ function buildSliders() { for (const [group, name, title, min, max, step, digits
   $(group).append(row);
 } }
 
+/** 降噪开关，立即生效。 */
+function buildSwitches() { for (const name of ["input_denoise", "output_denoise"]) {
+  const box = $(name), fill = () => { box.checked = Boolean(config.settings.params[name]); };
+  box.onchange = () => { config.settings.params[name] = box.checked; save(); };
+  refill.push(fill);
+  fill();
+} }
+
 // ---- 状态 ----
 
 function say(kind, text, detail = "") {
   if ($("band").dataset.state !== kind) { $("band").dataset.state = kind; recolour(); }
   if ($("state").textContent === text && $("detail").textContent === detail) return;
   const moved = $("state").textContent !== text;
-  $("state").textContent = text;
-  $("detail").textContent = detail;
+  put($("state"), text);
+  put($("detail"), detail);
   if (moved) fadeIn($("status"), 0, 6);
 }
 const ms = (value) => (value === null || value === undefined ? "–" : `${Math.round(value)} ms`);
 function render() {
   const s = now.snapshot, live = running && s?.connected && s.engine === "ready";
-  put($("s-delay"), live ? ms(s.delay_ms === null ? null : s.delay_ms + 20) : "–");
+  const delay = ms(s?.delay_ms === null ? null : s?.delay_ms + 20);
+  put($("s-delay"), live ? delay : "–");
   put($("s-rtt"), live ? ms(s.rtt_ms) : "–");
   put($("s-infer"), live ? ms(s.infer_ms) : "–");
   put($("s-gaps"), live ? `${s.underruns} 次` : "–");
   const label = $("toggle").querySelector("span"), name = running ? "停止音频转换" : stopped ? "启动服务" : "开始音频转换";
   if (label.textContent !== name) {
-    label.textContent = name;
+    put(label, name);
     $("toggle-icon").setAttribute("href", running ? "#i-stop" : "#i-play");
     $("toggle").classList.toggle("on", running);
     fadeIn(label, 0, 4, 160);
   }
   if ($("quit")) $("quit").hidden = !now.holding;
-  bottom.hidden = windows || (page === "connect" && !now.holding);
+  bottom.hidden = windows || !(page === "main" || page === "connect" && now.holding);
+  if (!windows && page === "main") entries();
+  if (!windows && page === "settings") pinned();
   $("busy-hint").hidden = !(running && managing);
   $("erase").disabled = running || busy || uploading;
   $("erase-hint").hidden = !running;
   $("upload").disabled = running || uploading || !online;
-  if (managing) for (const b of document.querySelectorAll("#files button")) b.disabled = running || uploading || !online;
+  if (managing) for (const b of document.querySelectorAll("#files button")) b.disabled = running || uploading || !online || b.dataset.used === "true";
   serviceState();
   if (busy) return;
   const muted = windows ? "" : "麦克风：静音", open = windows ? "" : "麦克风：原声";
@@ -280,24 +377,65 @@ function render() {
     if (s.engine === "failed") return say("bad", "变声异常，已静音", s.engine_error);
     if (s.engine === "idle") return say("wait", "请选择 .pth文件", "已静音");
     if (s.engine !== "ready") return say("wait", "加载模型", "已静音");
-    return say("good", "正在变声", s.notice || s.model.replace(/\.pth$/, ""));
+    return say("good", "正在变声", s.notice || (s.slow ? "推理较慢，请增大采样长度" : small() ? delay : s.model.replace(/\.pth$/, "")));
   }
   if (s?.fatal) return say("bad", now.holding ? "已停止，已静音" : "已停止", s.fatal);
   if (stopped && failure) return say("bad", "启动失败", failure);
   if (stopped) return say("wait", "服务未运行", now.holding ? muted : open);
+  if (online && full()) return say("wait", "人数已满", [`${server.clients.limit} 个客户端正在使用`, now.holding ? muted : open].filter(Boolean).join("，"));
   if (online === false) return say("wait", "服务器离线", [offline, "重试中", ...(now.holding ? [muted] : [])].join("，"));
   if (server?.gpu === "") return say("bad", "显卡不可用", "未检测到 NVIDIA 显卡");
   if (now.holding) return say("wait", "已停止", muted);
   say("", "未开始", open);
 }
 
+/** 常驻通知的开关。 */
+function pinned() {
+  const { notice_error: failed } = now;
+  put($("pinned-hint"), config.notice && failed || "运行时显示，可切换模型和音调");
+  $("pinned-hint").classList.toggle("wrong", Boolean(config.notice && failed));
+}
+
+/** 手机主页各入口的当前值。 */
+function entries() {
+  const { model, params } = config.settings, { upload } = now, set = { general: [], performance: [] };
+  for (const [group, name, title, , , , digits, scale] of SLIDERS) {
+    if (params[name] !== config.defaults[name]) set[group].push(`${title} ${(params[name] / scale).toFixed(digits)}`);
+  }
+  if (params.input_denoise) set.performance.push("输入降噪");
+  if (params.output_denoise) set.performance.push("输出降噪");
+  const empty = server && !server.files.some((f) => f.name.toLowerCase().endsWith(".pth"));
+  fillEntry("voices", upload?.active ? `上传中 ${upload.percent ?? 0}%` : empty ? "暂无模型" : model || "未选择", !model);
+  fillEntry("apps", appNames() || "未选择", !config.apps.length);
+  if (changed("chosen", config.apps)) $("e-icons").replaceChildren(...config.apps.slice(0, 3).map(appIcon));
+  for (const group in set) fillEntry(group, set[group].join("，") || "默认");
+}
+/** need：开始前需要设置。 */
+function fillEntry(name, text, need = false) {
+  put($(`e-${name}`), text);
+  $(`e-${name}`).classList.toggle("need", need);
+}
+
+/** 其他客户端已占满全部名额。 */
+const full = () => !running && Boolean(server?.clients?.full);
 const pause = (time) => new Promise((done) => setTimeout(done, time));
 const next = () => new Promise((done) => { told.push(done); });
 const told = [];
+let edits;
+/** 在通知中修改了设置，重新读取。 */
+const reread = act(async () => {
+  config = await invoke("get_config");
+  for (const fn of refill) fn();
+  load();
+  render();
+});
 function hear(status) {
+  if (edits !== undefined && status.edits !== undefined && status.edits !== edits) reread();
+  edits = status.edits ?? edits;
   now = status;
   running = Boolean(now.converting);
   if (now.levels) heard(now.levels);
+  if (changed("linked", running && now.snapshot?.connected) && page === "settings") refresh(); // 可能从通知开始或停止
   if (now.snapshot?.relogin && page !== "connect") askLogin({ relogin: true, message: now.snapshot.fatal });
   if (!busy || now.silent) render();
   for (const done of told.splice(0)) done();
@@ -351,6 +489,7 @@ function draw() { frame ||= requestAnimationFrame(drawTrace); }
 function recolour() { ink = ""; inkUntil = performance.now() + 600; draw(); }
 function drawTrace() {
   frame = 0;
+  if ($("trace").hidden) return; // 换页时由 recolour 重新开始
   // 两个采样之间平滑移动
   const glide = calm.matches ? 0 : Math.min(1, (performance.now() - sampled) / EVERY) * STEP;
   const width = canvas.clientWidth, height = canvas.clientHeight, scale = devicePixelRatio || 1;
@@ -383,7 +522,7 @@ function ask(title, text, yes, fn) {
   $("confirm-text").textContent = text;
   $("confirm-ok").textContent = yes;
   $("confirm-ok").onclick = () => { $("confirm").close(); act(fn)(); };
-  $("confirm").showModal();
+  popup($("confirm"));
 }
 
 /** 等待用户确认，取消时返回 false。 */
@@ -413,7 +552,7 @@ function askLogin(error) {
   fillStored();
   $("connect-cancel").hidden = true;
   mark("password", error.message);
-  if (page !== "connect") show("connect");
+  if (page !== "connect" || layers.length) home("connect");
   return true;
 }
 function mark(field, text = "") {
@@ -494,9 +633,11 @@ $("address").addEventListener("input", (event) => {
   tidy();
   if ($("address").value.includes(".")) $("password").select(); // 粘贴了完整的指令
 });
+// 手机上用普通输入框加圆点遮挡：密码类型会换成安全键盘，不能从输入法剪贴板粘贴
+if (windows) $("password").type = "password";
 $("reveal").onclick = () => {
-  const open = $("password").type === "password";
-  $("password").type = open ? "text" : "password";
+  const open = !$("password").classList.toggle("masked");
+  if (windows) $("password").type = open ? "text" : "password";
   $("reveal").textContent = open ? "隐藏" : "显示";
   $("reveal").setAttribute("aria-pressed", open);
 };
@@ -527,26 +668,42 @@ $("connect-form").onsubmit = async (event) => {
     }
     ({ address: config.address, way: config.way } = await invoke("get_config"));
     if (way === "ssh") say("wait", "连接中", "正在连接服务");
-    $("password").value = "";
     server = online = null;
     [stopped, failure] = [false, ""];
     now = { ...now, converting: false, snapshot: null };
     running = false;
     await refresh();
-    show("main");
+    home("main");
   } catch (error) {
     const field = error?.field ?? "address";
     mark(field, words(error));
     $(field).select(); // 直接输入即可替换
   } finally { busy = false; $("connect").disabled = false; $("connect").removeAttribute("aria-busy"); render(); }
 };
-$("connect-cancel").onclick = () => { $("password").value = ""; show("main"); };
+$("connect-cancel").onclick = () => leave(layers.at(-1));
 
 // ---- 主页 ----
 
+const fileOf = (name) => server?.files.find((f) => f.name === name);
+const fits = (index, model) => !index?.version || !model?.version || index.version === model.version;
 function indexSelect(names) {
-  const items = [["auto", "自动匹配"], ["", "不使用"], ...names.map((i) => [i, i])];
-  select("index", items, config.settings.index, (value) => { config.settings.index = value; save(); });
+  const model = fileOf(config.settings.model);
+  const items = [["auto", "自动匹配"], ["", "不使用"], ...names.map((name) => {
+    const index = fileOf(name), ok = fits(index, model);
+    return [name, ok ? name : `${name}（${index.version}，不适用）`, !ok];
+  })];
+  select("index", items, config.settings.index, (value) => { config.settings.index = value; save(); indexNote(); });
+  indexNote();
+}
+/** 显示实际使用的索引。没有可用索引时，Index Rate 不起作用，因此禁用。 */
+function indexNote() {
+  const { model: name, index: choice } = config.settings, model = fileOf(name);
+  const used = choice === "auto" ? model?.match : choice, wrong = choice === "auto" && !used && fileOf(model?.unfit);
+  put($("index-note"), !model || choice !== "auto" ? "" : used || (wrong ? `${wrong.name} 为 ${wrong.version} 格式，模型为 ${model.version}` : "未匹配到索引"));
+  $("index-note").hidden = !$("index-note").textContent;
+  const row = document.querySelector("[data-param=index_rate]"), off = Boolean(model) && !used;
+  row?.classList.toggle("off", off);
+  for (const input of row?.querySelectorAll("input") ?? []) input.disabled = off;
 }
 
 /** 当前模型的底色，切换时滑动到新位置。 */
@@ -561,9 +718,10 @@ function placePill(slide = true) {
 addEventListener("resize", () => { placePill(false); draw(); });
 
 // 模型较多时默认只显示当前模型
-const LIMIT = windows ? 8 : 4;
+const LIMIT = 8;
 let opened = null; // null 表示按数量自动决定
 async function fold(slide = true) {
+  if (!windows) return placePill(false); // 手机上模型单独一页，全部显示
   const list = $("models"), view = $("models-view"), row = list.querySelector("label:has(:checked)");
   const count = list.querySelectorAll("label").length, open = !row || count < 2 || (opened ?? count <= LIMIT);
   $("fold").hidden = managing || !row || count < 2;
@@ -614,7 +772,8 @@ function load() {
     if (!["", "auto"].includes(chosen.index) && !indexes.includes(chosen.index)) chosen.index = "auto";
     if (JSON.stringify(chosen) !== old) save();
   } else if (!["", "auto"].includes(chosen.index)) indexes.push(chosen.index);
-  if (!all.length) managing = false;
+  if (!all.length) leave(manager);
+  $("voices-title").textContent = windows ? "加载模型" : managing ? "全部文件" : ".pth文件";
   $("manage").hidden = !server?.files.length;
   $("manage").textContent = managing ? "完成" : "管理";
   $("models-view").hidden = managing;
@@ -647,10 +806,14 @@ function load() {
   put($("f-way"), WAYS[config.way]?.title ?? "–");
   const address = config.address ?? "", line = $("f-address"); // 过长时在 @ 和 . 之后换行
   if (line.textContent !== address) line.replaceChildren(...address.split(/(?<=[@.])/).flatMap((part) => [part, make("wbr")]));
+  put($("f-protocol"), running && now.snapshot?.connected ? now.snapshot.protocol : "–");
   put($("f-gpu"), !server ? "–" : server.gpu === "" ? "未检测到" : server.gpu ?? "检测中");
+  for (const name of ["input_denoise", "output_denoise"]) $(name).disabled = Boolean(server) && !(name in server.params); // 旧版服务端没有降噪
+  put($("f-clients"), server?.clients ? `${server.clients.used} / ${server.clients.limit}` : "–");
   put($("f-server"), server?.version ?? "–");
   put($("f-client"), config.version);
-  if (changed("errors", server?.errors)) $("errors").replaceChildren(...(server?.errors ?? []).map((e) => {
+  const errors = server?.errors?.filter((e) => e.time > (config.cleared ?? 0));
+  if (changed("errors", errors)) $("errors").replaceChildren(...(errors ?? []).map((e) => {
     const row = make("li");
     row.append(make("time", when(e.time)), make("span", e.text));
     return row;
@@ -658,6 +821,7 @@ function load() {
   if (changed("files", server?.files)) $("files").replaceChildren(...(server?.files ?? []).map((f) => {
     const row = make("li"), button = make("button", "", { type: "button", className: "icon" });
     button.setAttribute("aria-label", `删除 ${f.name}`);
+    button.dataset.used = Boolean(f.used); // 其他客户端正在使用
     button.append(icon("delete"));
     button.onclick = () => {
       ask(`删除 ${f.name}？`, "删除后不可恢复", "删除", async () => {
@@ -670,21 +834,24 @@ function load() {
         await refresh();
       });
     };
-    row.append(make("span", f.name), make("small", size(f.size)), button);
+    row.append(make("span", f.name), make("small", f.used ? "使用中" : size(f.size)), button);
     return row;
   }));
 }
-$("manage").onclick = act(async () => {
-  managing = !managing;
+function manage(on) {
+  managing = on;
   load();
   render();
   fadeIn($(managing ? "files" : "models"), managing ? 8 : -8);
-});
-$("open-settings").onclick = async () => { await show("settings"); if (running || !telling) refresh(); };
-$("back").onclick = () => show("main");
+}
+const manager = { page: true, close: () => manage(false) };
+$("manage").onclick = () => { if (managing) return leave(manager); enter(manager); manage(true); };
+$("open-settings").onclick = async () => { if (page !== "main") return; await visit("settings"); if (running || !telling) refresh(); };
+$("back").onclick = () => leave(layers.findLast((layer) => layer.page));
 $("toggle").onclick = () => {
   if (running) return change("停止中", () => invoke("stop"))();
   if (stopped) return service("start", "正在启动服务");
+  if (full()) return toast("人数已满");
   if (server && !server.files.some((f) => f.name.endsWith(".pth"))) return toast("请上传模型");
   if (!config.settings.model) return toast("请选择 .pth文件");
   if (!windows && !config.apps.length) return toast("请选择应用");
@@ -720,20 +887,26 @@ $("erase").onclick = () => ask("清除所有数据？",
     await invoke("reset");
     config = await invoke("get_config");
     for (const fn of refill) fn();
-    [server, online, stopped, failure, managing, opened] = [null, null, false, "", false, null];
+    [server, online, stopped, failure, opened] = [null, null, false, "", null];
     forget();
     load();
-    if (windows) await loadDevices(); else showAppNames();
-    show("connect");
+    if (windows) await loadDevices();
+    home("connect");
     toast("已清除");
   }));
-$("service-restart").onclick = () => service("restart", "正在重启服务");
-$("service-stop").onclick = () => ask("停止服务？", "仅停止变声服务，不会关闭服务器", "停止", () => service("stop", "正在停止服务"));
+$("service-restart").onclick = () => {
+  const go = () => service("restart", "正在重启服务"), others = server?.clients?.used;
+  if (others) ask("重启服务？", `${others} 个客户端正在使用，重启期间静音`, "重启", go); else go();
+};
+$("service-stop").onclick = () => {
+  const others = server?.clients?.used;
+  ask("停止服务？", others ? `${others} 个客户端正在使用，停止后变声将中断` : "仅停止变声服务，不会关闭服务器", "停止", () => service("stop", "正在停止服务"));
+};
 $("switch").onclick = () => {
   fillStored();
-  $("connect-cancel").hidden = false;
+  $("connect-cancel").hidden = !windows; // 手机用返回
   // 手机上停止后应用保持静音
-  change("停止中", async () => { if (running) await invoke("stop"); show("connect"); })();
+  change("停止中", async () => { if (running) await invoke("stop"); visit("connect"); })();
 };
 
 // ---- 模型管理 ----
@@ -775,10 +948,36 @@ function pickRow(item, title, more, checked, onchange) {
 }
 $("upload").onclick = act(async () => {
   if (windows) return (await invoke("upload")) && follow();
+  const picked = await pick();
+  if (picked) return send(picked);
   const files = await invoke("downloads");
   $("download-list").replaceChildren(...files.map((f) => pickRow(f, f.name, size(f.size), false, null)));
-  $("downloads").showModal();
+  popup($("downloads"));
 });
+/** 打开系统文件选择器。旧版管理器没有反应，此时返回 null。 */
+let pickable = true;
+const pick = () => new Promise((done) => {
+  if (!pickable) return done(null);
+  const input = $("picker"), wait = new AbortController();
+  const timer = setTimeout(() => { wait.abort(); pickable = false; done(null); }, 1200);
+  // 选择器打开时页面会失去焦点
+  for (const [target, name] of [[window, "blur"], [document, "visibilitychange"]]) {
+    target.addEventListener(name, () => { clearTimeout(timer); wait.abort(); }, { signal: wait.signal });
+  }
+  input.value = "";
+  input.onchange = () => { clearTimeout(timer); wait.abort(); done([...input.files]); };
+  input.click();
+});
+/** 把选中的文件发给后台程序，由后台上传到服务器。 */
+async function send(files) {
+  if (files.some((file) => !/\.(pth|index)$/i.test(file.name))) return toast("仅支持 .pth 和 .index");
+  const url = await invoke("receive", { files: files.map((file) => file.name) });
+  const sent = (async () => {
+    for (const [n, file] of files.entries()) await fetch(`${url}/${n}`, { method: "POST", body: new Blob([file]) });
+  })().catch(() => {}); // 失败原因由后台程序给出
+  await follow();
+  await sent;
+}
 $("up-cancel").onclick = act(() => invoke("upload_cancel"));
 for (const button of document.querySelectorAll("[data-close]")) button.onclick = () => button.closest("dialog").close();
 
@@ -796,37 +995,73 @@ if (windows) { $("reload").onclick = act(loadDevices); }
 // ---- Android ----
 
 let installed = null;
-function showAppNames() {
-  const name = (id) => installed?.find((a) => a.id === id)?.name || id;
-  $("app-names").textContent = config.apps.map(name).join("、") || "未选择";
+/** 应用列表读取完成前只显示数量。 */
+const appNames = () => (!installed ? config.apps.length && `${config.apps.length} 个应用`
+  : config.apps.map((id) => installed.find((app) => app.id === id)?.name || id).join("、"));
+function appIcon(id) {
+  const picture = make("img", "", { src: `ksu://icon/${id}`, alt: "", loading: "lazy" });
+  picture.onerror = () => picture.remove(); // 旧版管理器不支持
+  return picture;
 }
 async function loadApps() {
-  installed = await invoke("apps");
-  installed.sort((a, b) => a.name.localeCompare(b.name, "zh"));
-  showAppNames();
+  const found = await invoke("apps");
+  if (!changed("installed", found)) return;
+  installed = found;
+  sortApps();
+  listApps(); // 提前生成，打开页面时不卡顿
+  render();
+}
+/** 已选的在前。 */
+const { compare } = new Intl.Collator("zh");
+function sortApps() {
+  const rank = (app) => (config.apps.includes(app.id) ? 0 : 1);
+  installed?.sort((a, b) => rank(a) - rank(b) || compare(a.name, b.name));
 }
 function listApps() {
+  $("app-list").dataset.empty = installed ? "无匹配应用" : "正在读取";
+  if (!installed) return;
   const word = $("search").value.trim().toLowerCase();
   const chosen = (app) => config.apps.includes(app.id);
   const found = installed.filter((app) => (chosen(app) || $("system").checked || !app.system)
     && (app.name + app.id).toLowerCase().includes(word));
-  $("app-list").replaceChildren(...found.map((app) => pickRow(app, app.name, app.id, chosen(app), (event) => {
-    config.apps = config.apps.filter((id) => id !== app.id);
-    if (event.target.checked) config.apps.push(app.id);
-  })));
+  if (!changed("apps", found.map((app) => [app.id, chosen(app)]))) return;
+  $("app-list").replaceChildren(...found.map((app) => {
+    const row = pickRow(app, app.name, app.id, chosen(app), (event) => {
+      config.apps = config.apps.filter((id) => id !== app.id);
+      if (event.target.checked) config.apps.push(app.id);
+      save(300);
+    });
+    row.querySelector("span").before(appIcon(app.id));
+    return row;
+  }));
 }
 if (!windows) {
   // 会恢复原声，需要确认
   $("quit").onclick = () => ask("恢复真实麦克风？", "所选应用将收到原声", "恢复", change("退出中", () => invoke("quit")));
-  $("choose").onclick = act(async () => {
-    $("choose").disabled = true;
-    try { if (!installed) await loadApps(); } finally { $("choose").disabled = false; }
-    $("search").value = "";
-    listApps();
-    $("apps").showModal();
-  });
+  for (const entry of document.querySelectorAll("#entries button")) entry.onclick = () => {
+    const name = entry.dataset.page;
+    if (page !== "main") return; // 正在换页
+    if (name === "apps") {
+      $("search").value = "";
+      sortApps();
+      listApps();
+    }
+    const shown = visit(name);
+    if (name === "apps") shown.then(act(loadApps)); // 可能刚安装了应用，动画结束后再读取
+    $(`page-${name}`).scrollTop = 0;
+    if (name === "voices") $("models").querySelector(":checked")?.scrollIntoView({ block: "center" });
+  };
   $("search").oninput = $("system").onchange = listApps;
-  $("apps").onclose = () => { showAppNames(); save(); };
+  refill.push(() => { $("pinned").checked = config.notice; $("logging").checked = !config.silent; });
+  $("pinned").onchange = () => { config.notice = $("pinned").checked; save(); };
+  $("logging").onchange = () => { config.silent = !$("logging").checked; save(); };
+  $("clear-log").onclick = () => ask("清空日志？", "运行日志将被删除，已导出的文件保留", "清空", async () => {
+    const last = Math.max(0, ...(server?.errors ?? []).map((e) => e.time));
+    await invoke("clear_log", { last });
+    config.cleared = Math.max(config.cleared, last);
+    render();
+    toast("已清空");
+  });
   $("down-ok").onclick = act(async () => {
     const files = chosen("download-list");
     if (!files.length) return;
@@ -845,14 +1080,16 @@ async function start() {
   config = await invoke("get_config");
   fillStored();
   buildSliders();
+  buildSwitches();
+  if (!windows) [$("pinned").checked, $("logging").checked] = [config.notice, !config.silent];
   load();
-  show(config.address ? "main" : "connect");
+  show(config.address ? "main" : "connect", 0);
   poll();
   // 变声时由音频连接反映服务器状态
   if (!telling) setInterval(() => {
     if (config.address && page !== "connect" && !running && !uploading && !document.hidden) refresh();
   }, 5000);
-  if (windows) await loadDevices(); else showAppNames();
+  if (windows) await loadDevices();
   if (config.address) await refresh();
   if (!windows) await loadApps();
   if (!now.upload) await next();

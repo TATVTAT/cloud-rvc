@@ -2,14 +2,15 @@ use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use cloud_rvc_core::{login, Client, Error, Params, Server, Settings, Snapshot, Uploads};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::bridge::{java, lock, Bridge, Source};
-use crate::{control, data_dir};
+use crate::notice::{self, Event, View};
+use crate::{control, data_dir, page};
 
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -18,6 +19,12 @@ struct Config {
     server: Option<Server>,
     apps: Vec<String>,
     settings: Settings,
+    /// 运行时显示常驻通知。
+    notice: bool,
+    /// 不记录日志。
+    silent: bool,
+    /// 清空日志时最近一条服务端错误的时间，此前的不再显示。
+    cleared: f64,
 }
 
 /// 界面可修改的设置，不含登录信息。
@@ -25,6 +32,8 @@ struct Config {
 struct Choices {
     apps: Vec<String>,
     settings: Settings,
+    notice: Option<bool>,
+    silent: Option<bool>,
 }
 
 /// 保存运行状态，供重启后的 worker 接管。
@@ -43,7 +52,7 @@ struct Pair {
 }
 
 #[derive(Default)]
-struct Worker {
+pub struct Worker {
     config: Config,
     source: Source,
     pair: Option<Pair>,
@@ -53,9 +62,32 @@ struct Worker {
     lost: Option<String>,
     closing: bool,
     logged: String,
+    /// 开始变声的时间，Unix 毫秒。
+    since: u64,
+    /// 在通知中修改设置的次数，界面据此重新读取设置。
+    edits: u32,
+    pub notice_error: Option<String>,
+    /// 通知线程，状态变化时告知。
+    events: Option<mpsc::Sender<Event>>,
+}
+
+/// 开机时运行：清除模块列表中上次的状态。
+pub fn boot() {
+    let config: Config = load("config.json").unwrap_or_default();
+    notice::describe(&View {
+        server: config.server.is_some(),
+        ..Default::default()
+    });
+}
+
+/// 没有替换麦克风，也没有请求时，过这段时间退出。
+fn idle_limit() -> Duration {
+    let seconds = std::env::var("CLOUD_RVC_IDLE").ok();
+    Duration::from_secs(seconds.and_then(|s| s.parse().ok()).unwrap_or(30))
 }
 
 pub fn run() {
+    control::log_panics();
     let _ = std::fs::write(
         data_dir().join("worker.pid"),
         std::process::id().to_string(),
@@ -65,29 +97,67 @@ pub fn run() {
         ..Default::default()
     };
     worker.resume();
+    let (events, inbox) = mpsc::channel();
+    worker.events = Some(events.clone());
     let worker = Arc::new(Mutex::new(worker));
-    let watched = worker.clone();
-    std::thread::spawn(move || loop {
-        std::thread::sleep(Duration::from_millis(20));
-        lock(&watched).check();
-    });
+    let (watched, shown) = (worker.clone(), worker.clone());
     let (uploads, watches) = (Uploads::default(), Arc::default());
-    let served = control::serve(move |request, send| {
-        if request["cmd"] == "watch" {
-            watch(&worker, &uploads, &watches, send);
-            return false;
+    // 正在处理的请求数，最近一次处理完的时间。
+    let requests = Arc::new(Mutex::new((0, Instant::now())));
+    let (pending, sending, limit) = (requests.clone(), uploads.clone(), idle_limit());
+    std::thread::spawn(move || loop {
+        // 没有替换麦克风时不需要频繁检查。
+        let running = lock(&watched).running();
+        std::thread::sleep(Duration::from_millis(if running { 20 } else { 500 }));
+        lock(&watched).check();
+        let (count, last) = *lock(&pending);
+        if count == 0 && last.elapsed() > limit && !sending.status().active {
+            let mut worker = lock(&watched);
+            if !worker.running() {
+                worker.closing = true;
+                notice::describe(&worker.view());
+                std::process::exit(0);
+            }
         }
-        let quit = request["cmd"] == "quit";
-        let answer = match online(&worker, &uploads, &request) {
-            Some(result) => result.map_err(|e| json!(e)),
-            None if request["cmd"] == "status" => Ok(status(&worker, &uploads)),
-            None => lock(&worker).handle(request).map_err(|e| json!(e)),
-        };
-        send(&answer.unwrap_or_else(|e| json!({ "error": e })));
+    });
+    std::thread::spawn(move || notice::run(shown, events, inbox));
+    let served = control::serve(move |request, send| {
+        lock(&requests).0 += 1;
+        let quit = answer(&worker, &uploads, &watches, request, send);
+        let mut requests = lock(&requests);
+        *requests = (requests.0 - 1, Instant::now());
         quit
     });
     control::log(format!("control: {served:?}"));
     std::process::exit(1);
+}
+
+/// 处理一个请求，返回 true 时退出。
+fn answer(
+    worker: &Arc<Mutex<Worker>>,
+    uploads: &Uploads,
+    watches: &Arc<AtomicU64>,
+    request: Value,
+    send: control::Send,
+) -> bool {
+    if request["cmd"] == "watch" {
+        watch(worker, uploads, watches, send);
+        return false;
+    }
+    let quit = request["cmd"] == "quit";
+    if quit {
+        lock(worker).closing = true;
+    }
+    let answer = match online(worker, uploads, &request) {
+        Some(result) => result.map_err(|e| json!(e)),
+        None if request["cmd"] == "status" => Ok(status(worker, uploads)),
+        None => lock(worker).handle(request).map_err(|e| json!(e)),
+    };
+    if quit {
+        notice::describe(&lock(worker).view());
+    }
+    send(&answer.unwrap_or_else(|e| json!({ "error": e })));
+    quit
 }
 
 fn status(worker: &Mutex<Worker>, uploads: &Uploads) -> Value {
@@ -137,7 +207,7 @@ fn watch(
 }
 
 /// 请求服务器，登录信息更新后保存。
-fn with_server<T>(
+pub fn with_server<T>(
     worker: &Mutex<Worker>,
     work: impl FnOnce(&mut Server) -> Result<T, Error>,
 ) -> Result<T, Error> {
@@ -179,6 +249,14 @@ fn online(
             uploads.cancel();
             lock(worker).reset().map(done).map_err(Error::from)
         }
+        // 使用系统文件选择器时，由页面发送文件内容。
+        "receive" => with_server(worker, |s| Ok(s.clone())).and_then(|server| {
+            let names: Vec<String> = serde_json::from_value(request["files"].clone())
+                .map_err(|e| Error::from(e.to_string()))?;
+            let (url, files) = page::receive(names).map_err(|e| e.to_string())?;
+            uploads.start(server, files)?;
+            Ok(json!(url))
+        }),
         "downloads" => Ok(json!(downloads())),
         "upload" => with_server(worker, |s| Ok(s.clone())).and_then(|server| {
             let wanted = request["files"].as_array().cloned().unwrap_or_default();
@@ -191,7 +269,7 @@ fn online(
             if files.is_empty() {
                 return Err("文件不存在".into());
             }
-            uploads.start(server, files)?;
+            uploads.start(server, files.into_iter().map(Into::into).collect())?;
             Ok(json!(true))
         }),
         "upload_cancel" => {
@@ -242,6 +320,10 @@ fn save(name: &str, value: &impl Serialize) -> Result<(), String> {
         .map_err(|e| format!("无法保存设置：{e}"))
 }
 
+pub fn silent() -> bool {
+    load::<Config>("config.json").is_some_and(|config| config.silent)
+}
+
 /// 手机重启后会变化，用于判断旧进程号是否有效。
 fn boot_id() -> String {
     std::fs::read_to_string("/proc/sys/kernel/random/boot_id")
@@ -259,17 +341,29 @@ impl Worker {
                 "apps": self.config.apps,
                 "settings": self.config.settings,
                 "defaults": Params::default(),
+                "notice": self.config.notice,
+                "silent": self.config.silent,
+                "cleared": self.config.cleared,
                 "version": env!("CARGO_PKG_VERSION"),
             })),
             "set_config" => {
                 let choices: Choices =
                     serde_json::from_value(request["config"].clone()).map_err(|e| e.to_string())?;
-                let server = self.config.server.clone();
                 self.set_config(Config {
-                    server,
+                    server: self.config.server.clone(),
                     apps: choices.apps,
                     settings: choices.settings,
+                    notice: choices.notice.unwrap_or(self.config.notice),
+                    silent: choices.silent.unwrap_or(self.config.silent),
+                    cleared: self.config.cleared,
                 })?;
+                Ok(json!(null))
+            }
+            "clear_log" => {
+                control::clear_log().map_err(|e| format!("无法清空日志：{e}"))?;
+                let last = request["last"].as_f64().unwrap_or_default();
+                self.config.cleared = self.config.cleared.max(last);
+                save("config.json", &self.config)?;
                 Ok(json!(null))
             }
             "start" => self.start().map(|_| json!(null)),
@@ -303,22 +397,67 @@ impl Worker {
         }
     }
 
-    fn status(&mut self) -> Value {
-        let state = self
-            .pair
-            .as_ref()
-            .map(|p| p.active.state())
-            .unwrap_or_default();
-        let snapshot = match &self.fatal {
+    fn snapshot(&self) -> Option<Snapshot> {
+        match &self.fatal {
             Some(s) => Some(s.clone()),
             None => lock(&self.source).as_ref().map(|c| c.snapshot()),
+        }
+    }
+
+    /// 应用已切换到虚拟麦克风，包括停止变声后保持静音。
+    fn running(&self) -> bool {
+        self.pair.is_some() || self.lost.is_some()
+    }
+
+    fn audio_error(&self) -> Option<String> {
+        let active = self.pair.as_ref().and_then(|p| p.active.state().error);
+        self.lost.clone().or(active)
+    }
+
+    /// 通知和模块列表显示的内容。
+    pub fn view(&self) -> View {
+        let (snapshot, settings) = (self.snapshot(), &self.config.settings);
+        let model = match &snapshot {
+            Some(s) if settings.model.is_empty() => s.model.clone(),
+            _ => settings.model.clone(),
         };
+        View {
+            enabled: self.config.notice && self.running(),
+            server: self.config.server.is_some(),
+            holding: self.pair.is_some(),
+            converting: self.converting,
+            since: self.since,
+            snapshot,
+            error: self.audio_error(),
+            model,
+            pitch: settings.params.pitch,
+        }
+    }
+
+    /// 告知通知线程。
+    fn changed(&self) {
+        if let Some(events) = &self.events {
+            let _ = events.send(Event::Changed);
+        }
+    }
+
+    /// 在通知中修改设置。
+    pub fn edit(&mut self, change: impl FnOnce(&mut Settings)) -> Result<(), String> {
+        let mut config = self.config.clone();
+        change(&mut config.settings);
+        self.edits += 1;
+        self.set_config(config)
+    }
+
+    fn status(&mut self) -> Value {
         json!({
             // 应用已切换到虚拟麦克风。
             "holding": self.pair.is_some(),
             "converting": self.converting,
-            "snapshot": snapshot,
-            "audio_error": self.lost.clone().or(state.error),
+            "snapshot": self.snapshot(),
+            "audio_error": self.audio_error(),
+            "edits": self.edits,
+            "notice_error": self.notice_error,
             "levels": lock(&self.source).as_ref().map(|c| c.levels()).unwrap_or_default(),
         })
     }
@@ -327,6 +466,7 @@ impl Worker {
     fn set_server(&mut self, server: Server) -> Result<(), String> {
         self.stop();
         self.config.server = Some(server);
+        self.changed();
         save("config.json", &self.config)
     }
 
@@ -335,7 +475,11 @@ impl Worker {
         if old == self.config {
             return Ok(());
         }
+        self.changed();
         save("config.json", &self.config)?;
+        if self.config.silent && !old.silent {
+            control::close_log();
+        }
         if old.settings != self.config.settings {
             if let Some(client) = &*lock(&self.source) {
                 client.set(self.config.settings.clone());
@@ -351,7 +495,7 @@ impl Worker {
         Ok(())
     }
 
-    fn start(&mut self) -> Result<(), String> {
+    pub fn start(&mut self) -> Result<(), String> {
         if self.closing {
             return Err("后台程序正在退出，请重试".into());
         }
@@ -373,12 +517,15 @@ impl Worker {
             .map_err(|e| e.to_string())?;
         *lock(&self.source) = Some(Arc::new(client));
         self.converting = true;
+        self.since = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |time| time.as_millis() as u64);
         self.pair.as_ref().unwrap().active.listen(true);
         self.remember();
         Ok(())
     }
 
-    fn stop(&mut self) {
+    pub fn stop(&mut self) {
         self.converting = false;
         self.fatal = None;
         if let Some(pair) = &self.pair {
@@ -388,9 +535,8 @@ impl Worker {
         self.remember();
     }
 
-    /// 退出，应用恢复真实麦克风。
-    fn quit(&mut self) {
-        self.closing = true;
+    /// 应用恢复真实麦克风。
+    pub fn quit(&mut self) {
         self.stop();
         self.release();
     }
@@ -403,16 +549,13 @@ impl Worker {
         self.stop();
         self.release();
         self.config = Config::default();
-        for name in ["config.json", "log.old.txt"] {
-            match std::fs::remove_file(data_dir().join(name)) {
-                Err(e) if e.kind() != ErrorKind::NotFound => {
-                    return Err(format!("无法清除数据：{e}"))
-                }
-                _ => {}
+        match std::fs::remove_file(data_dir().join("config.json")) {
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                return Err(format!("无法清除数据：{e}"));
             }
+            _ => {}
         }
-        // 日志正在使用，只清空内容。
-        std::fs::write(data_dir().join("log.txt"), "").map_err(|e| format!("无法清除日志：{e}"))
+        control::clear_log().map_err(|e| format!("无法清空日志：{e}"))
     }
 
     /// 先启动新进程再结束旧进程，中间不会恢复真实麦克风。
@@ -461,6 +604,7 @@ impl Worker {
         if now != self.logged {
             control::log(&now);
             self.logged = now;
+            self.changed();
         }
         let ended = snapshot.filter(|s| s.fatal.is_some());
         if ended.is_some() {
@@ -491,6 +635,7 @@ impl Worker {
                         self.lost = Some(format!(
                             "麦克风替换失效，已尝试关闭系统麦克风（{e}）。点击“退出”可恢复"
                         ));
+                        self.changed();
                         return;
                     }
                 },
@@ -507,6 +652,7 @@ impl Worker {
     }
 
     fn remember(&self) {
+        self.changed();
         let bridges = self
             .pair
             .iter()

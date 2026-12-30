@@ -53,7 +53,8 @@ run() {
   mkdir -p "$DATA/cache"
   chown -R cloud-rvc:cloud-rvc "$DATA"
   PASSWORD=$(conf PASSWORD)
-  export PASSWORD HOME=$DATA/cache NUMBA_CACHE_DIR=$DATA/cache/numba PYTHONPATH=$LIB/current PYTHONUNBUFFERED=1
+  MAX_CLIENTS=$(conf MAX_CLIENTS)
+  export PASSWORD MAX_CLIENTS HOME=$DATA/cache NUMBA_CACHE_DIR=$DATA/cache/numba PYTHONPATH=$LIB/current PYTHONUNBUFFERED=1
   export CLOUD_RVC_DATA=$DATA/data CLOUD_RVC_MODELS=$DATA/models CLOUD_RVC_RVC_ROOT=$LIB/current/rvc
   unset PYTHONHOME LD_LIBRARY_PATH
   cd /

@@ -18,11 +18,12 @@ from spake2 import SPAKEError
 
 from . import __version__
 from . import protocol as P
-from .engine.supervisor import Engine
+from . import quic
 from .login import confirmation, server_side
 from .models import ModelStore
+from .seats import Seats
 from .session import Session
-from .settings import RELOAD_PARAMS, Secrets, Settings, validate_params
+from .settings import Secrets, Settings
 
 log = logging.getLogger(__name__)
 MAX_UPLOAD = 2 * 1024**3
@@ -53,20 +54,15 @@ class Throttle:
 
 
 class Service:
-    def __init__(self, settings: Settings, secret: Secrets, store: ModelStore, engine: Engine, fingerprint: str):
-        self.settings, self.secrets, self.store, self.engine = settings, secret, store, engine
+    def __init__(self, settings: Settings, secret: Secrets, store: ModelStore, seats: Seats, fingerprint: str):
+        self.settings, self.secrets, self.store, self.seats = settings, secret, store, seats
         self.fingerprint = fingerprint
-        self.gpu: str | None = "fake" if engine.fake else None  # None 检测中，"" 未检测到
-        self.session: Session | None = None
+        self.gpu: str | None = "fake" if seats.fake else None  # None 检测中，"" 未检测到
         self.throttle = Throttle()
         self.logins: dict[str, tuple[float, bytes, tuple]] = {}
         self._activity = settings.dir / "last_active"
         self._touched = 0.0
         self.touch()
-
-    @property
-    def block_frames(self) -> int:
-        return self.settings.params["block_ms"] * P.RATE // 1000
 
     def touch(self) -> None:
         """记录最近使用时间，供外部的空闲关机脚本读取。"""
@@ -75,72 +71,36 @@ class Service:
             self._activity.touch()
 
     async def check_gpu(self) -> None:
-        code = "import torch; print(torch.cuda.get_device_name(0) if torch.cuda.is_available() else '')"
+        code = ("import torch; ok = torch.cuda.is_available(); "
+                "print(torch.cuda.mem_get_info()[0] if ok else 0, torch.cuda.get_device_name(0) if ok else '')")
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-c", code, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
         try:
             out, _ = await asyncio.wait_for(proc.communicate(), 180)
-            self.gpu = out.decode("utf-8", "replace").strip()
         except asyncio.TimeoutError:
             proc.kill()
-            self.gpu = ""
-        print(f"显卡：{self.gpu}" if self.gpu
+            out = b""
+        free, _, self.gpu = out.decode("utf-8", "replace").strip().partition(" ")
+        if self.gpu:
+            self.seats.fit(int(free))
+        print(f"显卡：{self.gpu}，最多 {self.seats.limit} 人同时使用" if self.gpu
               else "显卡：未检测到，请检查 NVIDIA 驱动，使用 Docker 时还需检查 NVIDIA Container Toolkit", flush=True)
 
-    def status(self) -> dict:
-        e = self.engine
-        return {
-            "engine": e.state,
-            "error": e.error,
-            "notice": e.notice,
-            "infer_ms": round(e.infer_ms, 1),
-            "restarts": e.restarts,
-            "model": self.settings.model,
-            "index": self.settings.index,
-            "params": self.settings.params,
-        }
-
-    def load_selected(self) -> None:
-        s = self.settings
-        if s.model not in self.store.models():
-            s.model, s.index = "", "auto"
-            s.save()
-        if not s.model:
-            self.engine.configure(None, None, s.params)
-            return
-        index = self.store.match_index(s.model) if s.index == "auto" else s.index
-        if index and index not in self.store.indexes():
-            index = ""
-        self.engine.configure(
-            self.store.path(s.model), self.store.path(index) if index else None, s.params
-        )
-
-    def update(self, params: dict, model=None, index=None) -> None:
-        params = validate_params(params)
-        s = self.settings
-        if model is not None and model != "" and model not in self.store.models():
-            raise ValueError("模型不存在")
-        if index is not None and index not in ("auto", "", *self.store.indexes()):
-            raise ValueError(".index文件不存在")
-        before = (s.model, s.index, {k: s.params[k] for k in RELOAD_PARAMS})
-        if model is not None and model != s.model:
-            s.model, s.index = model, "auto"
-        if index is not None:
-            s.index = index
-        s.params.update(params)
-        s.save()
-        if before != (s.model, s.index, {k: s.params[k] for k in RELOAD_PARAMS}):
-            self.load_selected()
-        else:
-            self.engine.set_params(s.params)
+    async def prepare(self) -> None:
+        if self.gpu is None:
+            await self.check_gpu()  # 先检测，此时显存还没有被占用
+        self.seats.preload()
 
 
 SERVICE = web.AppKey("service", Service)
 
 
 def peer_of(request: web.Request) -> str:
+    return address(request.remote or "?")
+
+
+def address(peer: str) -> str:
     """客户端地址，IPv6 按 /64 归并。"""
-    peer = request.remote or "?"
     with contextlib.suppress(ValueError):
         if ipaddress.ip_address(peer).version == 6:
             return str(ipaddress.ip_network(f"{peer}/64", strict=False))
@@ -222,14 +182,21 @@ async def login_confirm(request: web.Request) -> web.Response:
 
 
 async def state(request: web.Request) -> web.Response:
-    service = request.app[SERVICE]
+    """参数 id 为客户端编号，不把自己算作其他客户端。"""
+    service, client = request.app[SERVICE], request.query.get("id", "")
+    seats, last = service.seats, service.settings.last
+    files = await asyncio.to_thread(service.store.listing)  # 首次读取模型格式较慢
+    names, used = {f["name"] for f in files}, seats.files(client)
+    model = last.model if last.model in names else ""
     return web.json_response({
-        **{k: v for k, v in service.status().items() if k != "error"},
         "version": __version__,
         "gpu": service.gpu,
-        "engine_error": service.engine.error,
-        "errors": [{"time": t, "text": text} for t, text in reversed(service.engine.recent_errors)],
-        "files": service.store.listing(),
+        "clients": {"used": seats.used, "limit": seats.limit, "full": seats.full(client)},
+        "errors": [{"time": t, "text": text} for t, text in reversed(seats.errors)],
+        "files": [{**f, "used": f["name"] in used} for f in files],
+        "model": model,
+        "index": last.index if model else "auto",
+        "params": last.params,
     })
 
 
@@ -255,9 +222,6 @@ async def upload(request: web.Request) -> web.Response:
         if target.exists():
             raise ValueError("同名文件已存在")
         partial.rename(target)
-        s = service.settings
-        if s.model and s.index == "auto" and service.store.match_index(s.model) == target.name:
-            service.load_selected()  # 刚上传的可能是当前模型的索引
     finally:
         partial.unlink(missing_ok=True)
     return web.json_response({"ok": True, "name": target.name})
@@ -267,13 +231,11 @@ async def delete_file(request: web.Request) -> web.Response:
     service = request.app[SERVICE]
     name = request.query.get("name", "")
     path = service.store.path(name)
-    used = name in (service.settings.model, service.settings.index)
-    if used and service.session:
+    if name in service.seats.files():
         raise ValueError("文件使用中")
     path.unlink()
+    service.seats.deleted(name)
     service.touch()
-    if used or path.suffix == ".index":
-        service.load_selected()
     return web.json_response({"ok": True})
 
 
@@ -281,22 +243,12 @@ async def stream(request: web.Request) -> web.StreamResponse:
     service = request.app[SERVICE]
     ws = web.WebSocketResponse(heartbeat=10, max_msg_size=P.MAX_MESSAGE, compress=False)
     await ws.prepare(request)
-    session = Session(service, ws, peer_of(request))
-    old, service.session = service.session, session
-    if old:
-        # 后连接的顶替先连接的，切换网络时能立即重连
-        await old.kick(P.CLOSE_REPLACED, "已在其他设备上连接")
-    log.info("client connected from %s", session.peer)
-    try:
-        await session.run()
-    finally:
-        if service.session is session:
-            service.session = None
-        log.info("client disconnected, %d blocks (%d muted)", session.blocks, session.muted_blocks)
+    await Session(service, ws, peer_of(request)).run()
     return ws
 
 
-def build_app(service: Service) -> web.Application:
+def build_app(service: Service, host: str = "", port: int = 0) -> web.Application:
+    """`port` 同时用于 QUIC（UDP），0 为不使用。"""
     app = web.Application(middlewares=[guard], client_max_size=64 * 1024)
     app[SERVICE] = service
     app.add_routes([
@@ -309,24 +261,29 @@ def build_app(service: Service) -> web.Application:
         web.post("/v1/files", upload),
         web.delete("/v1/files", delete_file),
     ])
-    tasks = []
+    tasks, listeners = [], []
 
     async def started(_):
         for leftover in service.store.root.glob(".upload-*"):  # 上次异常退出的残留
             leftover.unlink(missing_ok=True)
-        service.engine.start()
-        service.load_selected()
-        if service.gpu is None:
-            tasks.append(asyncio.create_task(service.check_gpu()))
+        tasks.append(asyncio.create_task(service.prepare()))
+        if port:
+            try:
+                listeners.append(await quic.listen(
+                    host, port, service.settings.cert, service.settings.cert_key,
+                    lambda socket, peer: Session(service, socket, address(peer)).run()))
+            except OSError as exc:  # 客户端会改用 WebSocket
+                log.warning("UDP 端口 %d 不可用：%s", port, exc)
 
     async def closing(_):
-        if service.session:
-            await service.session.kick(WSCloseCode.GOING_AWAY, "服务正在重启")
+        await asyncio.gather(*(s.kick(WSCloseCode.GOING_AWAY, "服务正在重启") for s in service.seats.sessions()))
 
     async def cleanup(_):
         for task in tasks:
             task.cancel()
-        await service.engine.close()
+        for listener in listeners:
+            listener.close()
+        await service.seats.close()
 
     app.on_startup.append(started)
     app.on_shutdown.append(closing)

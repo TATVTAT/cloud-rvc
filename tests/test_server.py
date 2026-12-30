@@ -115,6 +115,8 @@ def test_files(server):
                 return m
 
             assert (await change(params={"pitch": 300}))["type"] == "error"
+            m = await change(params={"crossfade_ms": 150, "input_denoise": True})
+            assert m["params"]["crossfade_ms"] == 150 and m["lag_ms"] == 150 + 40 + 5 + 10
             assert (await change(model="../x.pth"))["type"] == "error"
             await call("DELETE", "/v1/files?name=voice.pth", 400)  # 使用中
             m = await change(params={"pitch": 3, "block_ms": 200}, model="new.pth")
@@ -125,7 +127,8 @@ def test_files(server):
         await call("DELETE", "/v1/files?name=../data/key.pem", 400)
         await call("DELETE", "/v1/files?name=voice.pth")
         st = await call("GET", "/v1/state")
-        assert st["files"] == [{"name": "new.pth", "size": 3_000_002}] and st["model"] == "new.pth"
+        assert st["files"] == [{"name": "new.pth", "size": 3_000_002, "version": "", "match": "", "unfit": "", "used": False}]
+        assert st["model"] == "new.pth" and st["clients"] == {"used": 0, "limit": 4, "full": False}
         assert st["params"]["pitch"] == 3 and st["gpu"] == "fake"
         assert sorted(p.name for p in s.models.iterdir()) == ["new.pth"]
         # 没有连接时可以删除当前模型

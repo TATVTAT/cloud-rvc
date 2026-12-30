@@ -60,16 +60,18 @@ pub fn java(uid: u32, args: &[&str]) -> Command {
             c.env("CLASSPATH", &jar);
             c.args([
                 "/system/bin",
-                "--nice-name=cloud-rvc-bridge",
+                if args[0] == "notice" {
+                    "--nice-name=cloud-rvc-notice"
+                } else {
+                    "--nice-name=cloud-rvc-bridge"
+                },
                 "com.cloudrvc.Bridge",
             ]);
             c
         }
     };
     command.args(args);
-    if let Ok(log) = control::log_file() {
-        command.stderr(log);
-    }
+    command.stderr(control::log_file().map_or(Stdio::null(), Stdio::from));
     command
 }
 

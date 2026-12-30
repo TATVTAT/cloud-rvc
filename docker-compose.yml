@@ -5,8 +5,10 @@ services:
     restart: unless-stopped
     ports:
       - "8443:8443"
+      - "8443:8443/udp" # 用于 QUIC，减少丢包时的延迟
     environment:
       PASSWORD: "" # 至少 8 位，留空自动生成。含 $ 时写作 $$
+      MAX_CLIENTS: "" # 同时使用的人数上限，留空自动
     volumes:
       - ./models:/models
       - data:/data

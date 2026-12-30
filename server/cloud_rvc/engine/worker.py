@@ -12,18 +12,17 @@ from pathlib import Path
 import numpy as np
 
 from . import ipc
+from ..models import index_version
 
 
 def index_problem(path: str, version: str) -> str:
     """检查索引与模型的版本是否一致，返回问题说明。"""
-    with open(path, "rb") as handle:
-        header = handle.read(8)  # faiss 文件头：4 字节类型，4 字节维度
-    size = int.from_bytes(header[4:8], "little") if len(header) == 8 else 0
-    if size == {"v1": 256, "v2": 768}[version]:
+    found = index_version(path)
+    if found == version:
         return ""
-    if size not in (256, 768):
+    if not found:
         return "无法识别 .index文件，已停用"
-    return f".index文件是 {'v1' if size == 256 else 'v2'} 格式，与 {version} 模型不匹配，已停用"
+    return f".index文件是 {found} 格式，与 {version} 模型不匹配，已停用"
 
 
 class NoiseGate:
@@ -58,6 +57,35 @@ class NoiseGate:
         return (pcm * curve).astype(np.float32)
 
 
+class InputDenoiser:
+    """输入降噪，与官方界面的处理方式相同。
+
+    每块与上一块重叠 overlap 个采样，淡入淡出衔接，因此增加相同长度的延迟。
+    gate(音频, 参考) 从参考中估计噪声，返回降噪后的音频。
+    """
+
+    def __init__(self, gate, block: int, overlap: int, history: int):
+        self.gate, self.block, self.overlap = gate, block, overlap
+        self.history = np.zeros(max(history, block + overlap), np.float32)
+        self.tail = None  # 上一块末尾尚未输出的部分，None 表示没有开启
+
+    def reset(self):
+        self.history.fill(0)
+        self.tail = None
+
+    def process(self, pcm, on: bool):
+        self.history = np.concatenate([self.history[len(pcm):], pcm])
+        if not on and self.tail is None:
+            return pcm
+        out = self.gate(self.history[-self.block - self.overlap:], self.history) if on else pcm
+        out, tail = out.copy(), pcm if self.tail is None else self.tail  # 刚开启时从原信号过渡，避免爆音
+        n = min(self.overlap, len(out), len(tail))  # 分块可以比重叠部分短
+        rise = np.sin(0.5 * np.pi * np.linspace(0, 1, n, dtype=np.float32)) ** 2
+        out[:n] = out[:n] * rise + tail[:n] * (1 - rise)
+        self.tail = out[self.block:].copy() if on else None
+        return out[: self.block]
+
+
 class FakeEngine:
     """测试用的模拟推理（环形调制）。"""
 
@@ -86,7 +114,7 @@ class FakeEngine:
         time.sleep(self.delay)
         t = (self.pos + np.arange(len(pcm))) / 48000
         self.pos += len(pcm)
-        return pcm * np.sin(2 * np.pi * 120 * t).astype(np.float32)
+        return pcm * np.sin(2 * np.pi * (120 + 10 * p["pitch"]) * t).astype(np.float32)
 
 
 class RvcEngine:
@@ -103,18 +131,55 @@ class RvcEngine:
         self.notice = index_problem(cfg["index_path"], self.engine.rvc.version) if cfg["index_path"] else ""
         self.has_index = bool(cfg["index_path"]) and not self.notice
         self.gate = NoiseGate()
-        self.engine.prewarm()
         self.block_frame = self.engine.block_frame
+        self._add_denoise()
+        self.engine.prewarm()
+        for on in (True, False):  # 首次降噪较慢
+            self.output_denoise = on
+            self.engine.process(self.input_denoise.process(np.zeros(self.block_frame, np.float32), on), 0, 0, 0, 1, -60.0)
+        self.reset()
         self.device = str(self.engine.config.device)
         if self.device.startswith("cuda"):
             self.device = self.engine.config.gpu_name or self.device
         elif os.environ.get("CLOUD_RVC_ALLOW_CPU") != "1":
             raise RuntimeError("没有检测到可用的 NVIDIA 显卡")
 
+    def _add_denoise(self):
+        """RVC 的流式推理没有降噪，这里加上官方界面中的两种。"""
+        import torch
+        from tools.torchgate import TorchGate
+
+        e = self.engine
+        device = e.config.device
+        clean = TorchGate(sr=e.sample_rate, n_fft=4 * e.zc, prop_decrease=0.9).to(device)
+
+        def gate(pcm, history):
+            pcm, history = (torch.from_numpy(x).to(device).unsqueeze(0) for x in (pcm, history))
+            return clean(pcm, history).squeeze(0).cpu().numpy()
+
+        self.input_denoise = InputDenoiser(gate, e.block_frame, e.sola_buffer_frame, len(e.input_wav))
+        self.output_denoise = False
+        self.output_history = torch.zeros_like(e.input_wav)
+        infer, resampler, e.resampler2 = e.rvc.infer, e.resampler2, None
+
+        def convert(*args):
+            """输出降噪在重采样之后、响度混合之前。"""
+            wav = infer(*args)
+            if resampler is not None:
+                wav = e.run_cuda_graph(resampler, "vst-output-resample", lambda x: resampler(x), wav)
+            self.output_history = torch.cat([self.output_history[e.block_frame:], wav[-e.block_frame:]])
+            if self.output_denoise:
+                wav = clean(wav.unsqueeze(0), self.output_history.unsqueeze(0)).squeeze(0)
+            return wav
+
+        e.rvc.infer = convert
+
     def reset(self):
         """清空上一次会话的音频。"""
         e = self.engine
         self.gate.reset()
+        self.input_denoise.reset()
+        self.output_history.zero_()
         for buffer in (e.input_wav, e.input_wav_res, e.sola_buffer, e.rvc.cache_pitch, e.rvc.cache_pitchf):
             buffer.zero_()
         e.rms_buffer.fill(0.0)
@@ -122,6 +187,8 @@ class RvcEngine:
     def process(self, pcm, p):
         index_rate = p["index_rate"] if self.has_index else 0.0
         pcm = self.gate.process(pcm, p["threshold"])
+        pcm = self.input_denoise.process(pcm, p["input_denoise"])
+        self.output_denoise = p["output_denoise"]
         return self.engine.process(pcm, p["pitch"], p["formant"], index_rate, p["rms_mix"], -60.0)
 
 

@@ -48,6 +48,27 @@ def commands():
             return
 
 
+def notice():
+    """把通知内容写入文件，从文件读取要点击的按钮。"""
+    if (folder / "refuse-notice").exists():
+        print("error 系统拒绝显示", flush=True)
+        sys.exit(2)
+
+    def clicks():
+        while True:
+            for file in folder.glob("*.click"):
+                file.unlink()
+                print(file.stem, flush=True)
+            time.sleep(0.02)
+
+    print("ready", flush=True)
+    threading.Thread(target=clicks, daemon=True).start()
+    with open(folder / "notice.txt", "a", encoding="utf-8", buffering=1) as shown:
+        for line in sys.stdin.buffer:
+            shown.write(line.decode())
+        shown.write("closed\n")
+
+
 def main():
     if sys.argv[1] == "apps":
         print("com.example.chat\t聊天\t0")
@@ -55,6 +76,8 @@ def main():
     if sys.argv[1] == "mute":
         (folder / "mute").write_text(sys.argv[2])
         return
+    if sys.argv[1] == "notice":
+        return notice()
     if (folder / "refuse").exists() or (folder / "refuse-shell").exists() and sys.argv[2] != "0":
         text(b"E", "系统拒绝替换麦克风")
         sys.exit(2)

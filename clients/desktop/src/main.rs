@@ -166,7 +166,8 @@ fn upload(app: State<App>, window: WebviewWindow) -> Result<bool, Error> {
         .add_filter("RVC (*.pth, *.index)", &["pth", "index"])
         .pick_files();
     let Some(files) = files else { return Ok(false) };
-    app.uploads.start(server, files)?;
+    app.uploads
+        .start(server, files.into_iter().map(Into::into).collect())?;
     Ok(true)
 }
 

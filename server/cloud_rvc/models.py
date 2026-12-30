@@ -2,10 +2,54 @@
 
 from __future__ import annotations
 
+import pickletools
 import re
+import zipfile
 from pathlib import Path
 
 SUFFIXES = {".pth", ".index"}
+
+
+def index_version(path: Path) -> str:
+    """索引适用的模型格式，无法识别时返回空。"""
+    with open(path, "rb") as handle:
+        header = handle.read(8)  # faiss 文件头：4 字节类型，4 字节维度
+    size = int.from_bytes(header[4:8], "little") if len(header) == 8 else 0
+    return {256: "v1", 768: "v2"}.get(size, "")
+
+
+def model_version(path: Path) -> str:
+    """模型格式，无法识别时返回空。只解析结构，不执行文件中的代码。"""
+    try:
+        if zipfile.is_zipfile(path):
+            with zipfile.ZipFile(path) as archive:
+                name = next(n for n in archive.namelist() if n.endswith("data.pkl"))
+                with archive.open(name) as handle:
+                    return _saved_version(handle)
+        with open(path, "rb") as handle:  # 旧格式：依次为标记、版本、系统信息和内容
+            for _ in range(3):
+                for _ in pickletools.genops(handle):
+                    pass
+            return _saved_version(handle)
+    except (OSError, ValueError, StopIteration, RuntimeError, zipfile.BadZipFile):
+        return ""
+
+
+def _saved_version(handle) -> str:
+    """字典中 version 的值，没有时为 v1，与 RVC 一致。"""
+    known, last, key = {}, None, False
+    for op, value, _ in pickletools.genops(handle):
+        if op.name in ("BINPUT", "LONG_BINPUT", "MEMOIZE"):
+            known[len(known) if value is None else value] = last
+            continue
+        if op.name in ("BINGET", "LONG_BINGET"):
+            value = known.get(value)
+        elif "UNICODE" not in op.name:
+            value = None
+        if key and value in ("v1", "v2"):
+            return value
+        last, key = value, value == "version"
+    return "v1"
 
 
 def _norm(text: str) -> str:
@@ -16,6 +60,7 @@ class ModelStore:
     def __init__(self, root: Path):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        self._versions: dict[str, tuple[tuple, str]] = {}
 
     def _files(self, suffix: str) -> list[str]:
         found = [*self.root.glob(f"*{suffix}"), *self.root.glob(f"*/*{suffix}")]
@@ -28,22 +73,40 @@ class ModelStore:
     def models(self) -> list[str]:
         return self._files(".pth")
 
+    def version(self, name: str) -> str:
+        path = self.root / name
+        stat = path.stat()
+        mark = stat.st_mtime_ns, stat.st_size
+        if self._versions.get(name, ("",))[0] != mark:
+            read = index_version if path.suffix == ".index" else model_version
+            self._versions[name] = mark, read(path)
+        return self._versions[name][1]
+
     def listing(self) -> list[dict]:
-        return [{"name": n, "size": (self.root / n).stat().st_size} for n in [*self.models(), *self.indexes()]]
+        files = []
+        for name in [*self.models(), *self.indexes()]:
+            entry = {"name": name, "size": (self.root / name).stat().st_size, "version": self.version(name)}
+            if name.endswith(".pth"):
+                entry["match"], entry["unfit"] = self.match_index(name)
+            files.append(entry)
+        return files
 
     def indexes(self) -> list[str]:
         # trained_*.index 是训练中间文件，不能用于检索
         return [n for n in self._files(".index") if not Path(n).name.startswith("trained_")]
 
-    def match_index(self, model: str) -> str:
-        """查找模型对应的索引，不确定时返回空。"""
+    def match_index(self, model: str) -> tuple[str, str]:
+        """查找模型对应的索引，返回可用的，以及名称对应但格式不符的，没有时为空。"""
         folder, stem = Path(model).parent, _norm(Path(model).stem)
         near = [n for n in self.indexes() if Path(n).parent == folder]
         named = [n for n in near if stem and stem in _norm(Path(n).stem)]
-        if named:
-            return min(named, key=len)
-        alone = sum(Path(n).parent == folder for n in self._files(".pth")) == 1
-        return near[0] if folder != Path(".") and alone and len(near) == 1 else ""
+        if not named and folder != Path(".") and len(near) == 1:
+            named = near if sum(Path(n).parent == folder for n in self.models()) == 1 else []
+        version = self.version(model)
+        usable = [n for n in named if not version or self.version(n) in ("", version)]
+        if usable:
+            return min(usable, key=len), ""
+        return "", min(named, key=len, default="")
 
     def path(self, name: str) -> Path:
         if name not in self._files(".pth") and name not in self._files(".index"):

@@ -1,11 +1,12 @@
 //! 登录和模型管理，均为阻塞调用。
 
 use std::io::ErrorKind;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::future::BoxFuture;
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
 use http_body_util::{combinators::BoxBody, BodyExt, Full, Limited, StreamBody};
@@ -51,6 +52,9 @@ pub struct Server {
     /// 经 SSH 连接时，host 是服务器本机，port、key 和 pin 在连上服务后填写。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<Ssh>,
+    /// 本客户端的编号，断线重连时用于取回名额。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub id: String,
 }
 
 /// 登录页填写的内容。
@@ -176,6 +180,12 @@ fn proof(key: &[u8], side: &str, pin: &str) -> Hmac<Sha256> {
 
 pub(crate) fn to_hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub fn random_id() -> String {
+    let mut bytes = [0; 16];
+    getrandom::fill(&mut bytes).expect("system random is available");
+    to_hex(&bytes)
 }
 
 fn from_hex(text: &str) -> Option<Vec<u8>> {
@@ -348,10 +358,12 @@ async fn in_time<T>(work: impl std::future::Future<Output = Result<T, Error>>) -
 /// SSH 登录时，服务可以尚未运行。
 pub fn login(form: &Login, known: Option<&Server>) -> Result<Server, Error> {
     let bad = "地址格式不正确";
+    let id = known.map(|server| server.id.clone());
+    let id = id.filter(|id| !id.is_empty()).unwrap_or_else(random_id);
     if form.way != "ssh" {
         let (host, port) = parse_address(&form.address, DEFAULT_PORT).ok_or(bad)?;
         return block(in_time(
-            Server::at(host, port, None).sign_in(&form.password),
+            Server::at(host, port, None, id).sign_in(&form.password),
         ));
     }
     // 不含点的内容多半是误填的密码，不能发送给 DNS。
@@ -372,7 +384,7 @@ pub fn login(form: &Login, known: Option<&Server>) -> Result<Server, Error> {
         let ssh = ssh.login().await?;
         match ssh.run("status").await?.0 {
             NOT_FOUND => Err(MISSING.into()),
-            _ => Ok(Server::at(LOCAL.into(), 0, Some(ssh))),
+            _ => Ok(Server::at(LOCAL.into(), 0, Some(ssh), id)),
         }
     }))
 }
@@ -404,13 +416,21 @@ fn quote(name: &str) -> String {
 }
 
 impl Server {
-    fn at(host: String, port: u16, ssh: Option<Ssh>) -> Self {
+    fn at(host: String, port: u16, ssh: Option<Ssh>, id: String) -> Self {
         Self {
             host,
             port,
             key: String::new(),
             pin: String::new(),
             ssh,
+            id,
+        }
+    }
+
+    /// 旧版保存的登录信息没有编号。
+    pub(crate) fn identify(&mut self) {
+        if self.id.is_empty() {
+            self.id = random_id();
         }
     }
 
@@ -534,7 +554,7 @@ impl Server {
         };
         let (port, password) = tokio::try_join!(read("port"), read("password"))?;
         let port = port.parse().map_err(|_| "无法读取服务端口")?;
-        *self = Self::at(LOCAL.into(), port, Some(ssh))
+        *self = Self::at(LOCAL.into(), port, Some(ssh), self.id.clone())
             .sign_in(&password)
             .await?;
         Ok(())
@@ -569,7 +589,9 @@ impl Server {
     }
 
     pub fn state(&mut self) -> Result<Value, Error> {
-        block(in_time(self.request(Method::GET, "/v1/state")))
+        self.identify();
+        let path = format!("/v1/state?id={}", self.id);
+        block(in_time(self.request(Method::GET, &path)))
     }
 
     pub fn delete(&mut self, name: &str) -> Result<(), Error> {
@@ -593,12 +615,12 @@ impl Server {
         })
     }
 
-    fn upload(&self, file: &Path, name: &str, progress: &Progress) -> Result<(), Error> {
-        let path = format!("/v1/files?name={}", quote(name));
+    fn upload(&self, upload: Upload, progress: &Progress) -> Result<(), Error> {
+        let path = format!("/v1/files?name={}", quote(&upload.name));
         block(async {
-            let unreadable = |e: std::io::Error| Error::from(format!("无法读取文件（{e}）"));
-            let file = tokio::fs::File::open(file).await.map_err(unreadable)?;
-            let size = file.metadata().await.map_err(unreadable)?.len();
+            let (size, file) = (upload.open)()
+                .await
+                .map_err(|e| Error::from(format!("无法读取文件（{e}）")))?;
             progress.size.store(size, Ordering::Relaxed);
             progress.sent.store(0, Ordering::Relaxed);
             let sent = progress.sent.clone();
@@ -651,6 +673,31 @@ impl<T> futures_util::Stream for SyncStream<T> {
     }
 }
 
+type Opened = std::io::Result<(u64, Box<dyn AsyncRead + Send + Unpin>)>;
+
+/// 等待上传的文件。
+pub struct Upload {
+    pub name: String,
+    /// 返回文件大小和内容。
+    pub open: Box<dyn FnOnce() -> BoxFuture<'static, Opened> + Send>,
+}
+
+impl From<PathBuf> for Upload {
+    fn from(path: PathBuf) -> Self {
+        let name = path.file_name().unwrap_or_default();
+        Self {
+            name: name.to_string_lossy().into_owned(),
+            open: Box::new(|| {
+                Box::pin(async move {
+                    let file = tokio::fs::File::open(path).await?;
+                    let size = file.metadata().await?.len();
+                    Ok((size, Box::new(file) as _))
+                })
+            }),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Progress {
     size: AtomicU64,
@@ -693,32 +740,25 @@ pub struct Uploads {
 }
 
 impl Uploads {
-    pub fn start(&self, mut server: Server, files: Vec<PathBuf>) -> Result<(), String> {
-        let name = |p: &Path| {
-            p.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        };
+    pub fn start(&self, mut server: Server, files: Vec<Upload>) -> Result<(), String> {
         let mut status = self.status.lock().unwrap();
         if status.active {
             return Err("正在上传".into());
         }
         *status = UploadStatus {
             active: true,
-            name: files.first().map(|p| name(p)).unwrap_or_default(),
+            name: files.first().map(|f| f.name.clone()).unwrap_or_default(),
             ..Default::default()
         };
         let progress = Arc::new(Progress::default());
         *self.progress.lock().unwrap() = progress.clone();
         let shared = self.status.clone();
         std::thread::spawn(move || {
-            for file in &files {
-                let name = name(file);
+            for file in files {
+                let name = file.name.clone();
                 shared.lock().unwrap().name = name.clone();
                 // 先查询状态，确认登录信息有效。
-                let sent = server
-                    .state()
-                    .and_then(|_| server.upload(file, &name, &progress));
+                let sent = server.state().and_then(|_| server.upload(file, &progress));
                 match sent {
                     Ok(()) => shared.lock().unwrap().done.push(name),
                     Err(e) => {

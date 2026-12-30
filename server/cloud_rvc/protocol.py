@@ -9,6 +9,8 @@ VERSION = 1
 RATE = 48000
 FRAME = 960  # 20 ms
 STREAM_PATH = "/v1/stream"
+ALPN = "cloud-rvc"
+REPEAT = 2  # QUIC 的每个数据报附带之前的包数
 MAX_MESSAGE = 16 * 1024
 
 KIND_AUDIO = 1
@@ -20,6 +22,7 @@ HEADER_SIZE = _HEADER.size
 CLOSE_REPLACED = 4001
 CLOSE_BAD_MESSAGE = 4002
 CLOSE_KEY_RESET = 4003
+CLOSE_FULL = 4004
 
 
 class ProtocolError(ValueError):
@@ -37,6 +40,31 @@ def unpack_audio(data: bytes) -> tuple[int, int, int, bytes]:
     if kind != KIND_AUDIO:
         raise ProtocolError(f"unknown binary message {kind}")
     return flags, seq, ts, data[HEADER_SIZE:]
+
+
+def sequence(packet: bytes) -> int:
+    return _HEADER.unpack_from(packet)[2]
+
+
+def pack_group(packets, limit: int) -> bytes:
+    """合并连续的几包，从旧到新。超出长度时舍弃较旧的。"""
+    parts, size = [], 0
+    for packet in reversed(packets):
+        size += 2 + len(packet)
+        if parts and size > limit:
+            break
+        parts.append(len(packet).to_bytes(2, "big") + packet)
+    return b"".join(reversed(parts))
+
+
+def unpack_group(data: bytes) -> list[bytes]:
+    packets, at = [], 0
+    while at + 2 <= len(data):
+        end = at + 2 + int.from_bytes(data[at : at + 2], "big")
+        packet, at = data[at + 2 : end], end
+        if end <= len(data) and len(packet) > HEADER_SIZE:
+            packets.append(packet)
+    return packets
 
 
 @dataclass(frozen=True)

@@ -30,7 +30,7 @@ export ANDROID_HOME=/path/to/sdk
 python scripts/build_android.py
 ```
 
-构建结果位于 `dist` 目录。
+构建结果位于 `dist` 目录，文件名包含 `clients/Cargo.toml` 中的版本号。测试版使用 `0.0.4-beta.1` 形式的版本号。
 
 ## 测试
 
@@ -45,3 +45,5 @@ cd ../server && python -m pytest
 ## 发布
 
 修改 `install.sh`、`server/pyproject.toml`、`server/cloud_rvc/__init__.py` 和 `clients/Cargo.toml` 中的版本号，同时推送 `main` 和对应标签（如 `v0.0.1`）。GitHub Actions 会构建镜像和客户端，并创建 Release 草稿。
+
+`module.yaml` 是 KernelSU 模块仓库使用的展示信息。模块仓库只收录不可修改的正式版，发布前需在仓库设置中开启 Release immutability。

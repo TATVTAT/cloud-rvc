@@ -1,26 +1,30 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Notify;
 use tokio::time::{sleep, timeout};
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::tungstenite::{Error as WsError, Message};
-use tokio_tungstenite::{client_async_tls_with_config, Connector};
 
-use crate::protocol::{pack, unpack, FRAME, RATE, VERSION};
-use crate::server::{NEW_CERTIFICATE, RELOGIN};
-use crate::{tls, Error, Playout, Server, Settings};
+use crate::protocol::{pack, unpack, FRAME, RATE, SPACING, VERSION};
+use crate::server::RELOGIN;
+use crate::transport::{self, Gone, Incoming};
+use crate::{Error, Playout, Server, Settings};
 
 const QUEUE: usize = 25; // 0.5 秒，超出后丢弃最旧的
 const LEVEL_EVERY: usize = RATE / 20; // 50 ms
 const LEVELS: usize = 100;
 const QUIET_LIMIT: Duration = Duration::from_secs(8); // 服务器每秒发送一次状态
+const GOODBYE: Duration = Duration::from_millis(300);
+const FULL: &str = "人数已满";
+/// 丢包时最多由 Opus 补出的包数，更长时静音。
+const CONCEAL: u64 = 5;
+/// 10 秒内没有补回的包达到 100 个（两个方向共约 1000 个）时，改用 WebSocket。
+/// 丢包较少时 QUIC 仍然更好。每秒最多计 25 个，避免短暂中断触发。
+const LOSSY: (u64, usize) = (100, 10);
 
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct Snapshot {
@@ -35,9 +39,13 @@ pub struct Snapshot {
     pub engine_error: String,
     pub notice: String,
     pub infer_ms: f32,
+    /// 推理速度低于实时。
+    pub slow: bool,
     pub model: String,
+    /// QUIC 或 WebSocket。
+    pub protocol: &'static str,
     pub rtt_ms: Option<u32>,
-    /// 从采集到播放的延迟，不含声卡缓冲。
+    /// 从说话到播放的延迟，不含声卡缓冲。
     pub delay_ms: Option<u32>,
     pub underruns: u32,
     pub reconnects: u32,
@@ -52,7 +60,11 @@ struct Shared {
     wake: Notify,
     changed: AtomicBool,
     connected: AtomicBool,
+    /// 正在结束，需要先通知服务器让出名额。
+    leaving: AtomicBool,
     burst: AtomicU64,
+    /// 服务器处理声音时额外增加的延迟，毫秒。
+    lag: AtomicU32,
     captured: AtomicU64,
     /// 上次记录后麦克风的最大音量。
     heard: AtomicI32,
@@ -97,7 +109,14 @@ impl Client {
                 runtime.block_on(async {
                     tokio::select! {
                         _ = run(&inner, server, &name) => {}
-                        _ = inner.stop.notified() => {}
+                        _ = async {
+                            inner.stop.notified().await;
+                            if inner.connected.load(Ordering::Acquire) {
+                                inner.leaving.store(true, Ordering::Release);
+                                inner.wake.notify_one();
+                                sleep(GOODBYE).await;
+                            }
+                        } => {}
                     }
                 });
                 disconnect(&inner);
@@ -168,7 +187,8 @@ impl Client {
         let captured = self.shared.captured.load(Ordering::Relaxed);
         s.delay_ms = p
             .position
-            .map(|at| (captured.saturating_sub(at) * 1000 / RATE as u64) as u32);
+            .map(|at| (captured.saturating_sub(at) * 1000 / RATE as u64) as u32)
+            .map(|ms| ms + self.shared.lag.load(Ordering::Relaxed));
         s
     }
 }
@@ -182,9 +202,12 @@ impl Drop for Client {
     }
 }
 
-enum End {
+pub(crate) enum End {
     /// 登录信息失效时停止，其他原因则重试。
     Lost(Error),
+    /// UDP 丢包严重，改用 WebSocket。
+    Lossy,
+    Full,
     Fatal(&'static str),
 }
 
@@ -201,12 +224,28 @@ fn disconnect(shared: &Shared) {
 }
 
 async fn run(shared: &Shared, mut server: Server, name: &str) {
-    let mut delay = 0.5;
+    server.identify();
+    let (mut delay, mut joined) = (0.5, false);
+    let mut udp = 2; // 短时间内断开两次后，只使用 WebSocket
     loop {
         let started = Instant::now();
-        let end = session(shared, &server, name).await;
+        let mut quic = false;
+        let end = session(shared, &server, name, udp > 0, &mut quic).await;
+        joined |= shared.connected.load(Ordering::Acquire);
         disconnect(shared);
+        if shared.leaving.load(Ordering::Acquire) {
+            return;
+        }
+        if quic && !matches!(end, End::Full) {
+            let steady = started.elapsed() > Duration::from_secs(300);
+            udp = if steady { 1 } else { udp - 1 };
+        }
         let lost = match end {
+            End::Lossy => {
+                udp = 0;
+                lock(&shared.snapshot).message = "正在切换连接方式".into();
+                continue;
+            }
             End::Fatal(reason) => {
                 lock(&shared.snapshot).fatal = Some(reason.into());
                 return;
@@ -215,6 +254,15 @@ async fn run(shared: &Shared, mut server: Server, name: &str) {
                 Ok(()) => "正在连接".into(),
                 Err(e) => e,
             },
+            // 断线后名额被占用时等待空位，不会占用其他客户端的名额。
+            End::Full if joined => {
+                delay = 2.0;
+                FULL.into()
+            }
+            End::Full => {
+                lock(&shared.snapshot).fatal = Some(FULL.into());
+                return;
+            }
             End::Lost(e) => e,
         };
         {
@@ -235,46 +283,32 @@ async fn run(shared: &Shared, mut server: Server, name: &str) {
     }
 }
 
-async fn session(shared: &Shared, server: &Server, name: &str) -> End {
+async fn session(shared: &Shared, server: &Server, name: &str, udp: bool, quic: &mut bool) -> End {
     if server.key.is_empty() {
         return Error::stale(RELOGIN).into();
     }
-    let connect = async {
-        let stream = server.reach(false).await?;
-        let mut request = format!("wss://{}:{}/v1/stream", server.host, server.port)
-            .into_client_request()
-            .map_err(|_| End::Fatal("服务器地址不正确"))?;
-        let bearer = format!("Bearer {}", server.key)
-            .parse()
-            .map_err(|_| Error::stale(RELOGIN))?;
-        request.headers_mut().insert("Authorization", bearer);
-        let (config, seen) = tls::config(Some(&server.pin));
-        let tls = Connector::Rustls(Arc::new(config));
-        client_async_tls_with_config(request, stream, None, Some(tls))
-            .await
-            .map_err(|e| match e {
-                _ if seen.mismatch() => Error::stale(NEW_CERTIFICATE).into(),
-                WsError::Http(r) if r.status() == 401 => Error::stale(RELOGIN).into(),
-                WsError::Http(r) if r.status() == 404 => End::Fatal("服务端版本不兼容，请更新"),
-                WsError::Http(r) => format!("服务器返回 {}", r.status().as_u16()).into(),
-                e => format!("连接失败（{e}）").into(),
-            })
-    };
     // SSH 需要先登录，耗时更长。
     let limit = Duration::from_secs(if server.ssh.is_some() { 20 } else { 10 });
-    let ws = match timeout(limit, connect).await {
-        Ok(Ok((ws, _))) => ws,
+    let (mut sender, mut receiver) = match timeout(limit, transport::open(server, udp)).await {
+        Ok(Ok(link)) => link,
         Ok(Err(end)) => return end,
         Err(_) => return "连接超时".into(),
     };
-    let (mut sink, mut stream) = ws.split();
+    *quic = sender.quic();
+    let quic = *quic;
 
-    let hello = json!({"type": "hello", "v": VERSION, "codec": "opus", "client": name});
-    if sink.send(Message::text(hello.to_string())).await.is_err() {
+    let mut hello =
+        json!({"type": "hello", "v": VERSION, "codec": "opus", "client": name, "id": server.id});
+    if quic {
+        hello["key"] = json!(server.key);
+    }
+    if sender.text(hello.to_string()).await.is_err() {
         return "连接已断开".into();
     }
+    lock(&shared.snapshot).protocol = if quic { "QUIC" } else { "WebSocket" };
     let clock = Instant::now();
     let ready = Notify::new();
+    let known = Mutex::new(Vec::new()); // 服务器支持的参数
 
     let send = async {
         ready.notified().await;
@@ -283,18 +317,20 @@ async fn session(shared: &Shared, server: &Server, name: &str) -> End {
                 .map_err(|e| format!("编码器错误（{e}）"))?;
         let _ = encoder.set_bitrate(opus::Bitrate::Bits(64_000));
         let (mut packet, mut seq, mut next_ping) = ([0u8; 1500], 0u32, Instant::now());
-        let lost = |_| "连接已断开";
+        let lost = |_: Gone| "连接已断开";
         loop {
+            if shared.leaving.load(Ordering::Acquire) {
+                sender.close().await;
+                std::future::pending::<()>().await; // 等待服务器确认
+            }
             if shared.changed.swap(false, Ordering::AcqRel) {
-                let text = set_message(&lock(&shared.settings));
-                sink.send(Message::text(text)).await.map_err(lost)?;
+                let text = set_message(&lock(&shared.settings), &lock(&known));
+                sender.text(text).await.map_err(lost)?;
             }
             if Instant::now() >= next_ping {
                 next_ping = Instant::now() + Duration::from_secs(2);
                 let ping = json!({"type": "ping", "t": clock.elapsed().as_millis() as u64});
-                sink.send(Message::text(ping.to_string()))
-                    .await
-                    .map_err(lost)?;
+                sender.text(ping.to_string()).await.map_err(lost)?;
             }
             let frame = lock(&shared.unsent).pop_front();
             let Some((pcm, ts)) = frame else {
@@ -308,9 +344,8 @@ async fn session(shared: &Shared, server: &Server, name: &str) -> End {
             let n = encoder
                 .encode(&pcm, &mut packet)
                 .map_err(|e| format!("编码失败（{e}）"))?;
-            sink.send(Message::binary(pack(seq, ts, &packet[..n])))
-                .await
-                .map_err(lost)?;
+            let audio = pack(seq, ts, &packet[..n]);
+            sender.audio(audio).await.map_err(lost)?;
             seq = seq.wrapping_add(1);
         }
         #[allow(unreachable_code)]
@@ -322,16 +357,30 @@ async fn session(shared: &Shared, server: &Server, name: &str) -> End {
             Ok(d) => d,
             Err(e) => return format!("解码器错误（{e}）").into(),
         };
+        let mut expected = None;
+        let (mut missing, mut losses) = (0, VecDeque::new());
         loop {
-            let message = match timeout(QUIET_LIMIT, stream.next()).await {
+            let message = match timeout(QUIET_LIMIT, receiver.next()).await {
                 Err(_) => return "服务器没有响应".into(),
-                Ok(None) | Ok(Some(Err(_))) => return "连接已断开".into(),
-                Ok(Some(Ok(m))) => m,
+                Ok(message) => message,
             };
             match message {
-                Message::Binary(data) => {
+                Incoming::Audio(data) => {
                     let Some(audio) = unpack(&data) else { continue };
+                    let mut burst = shared.burst.load(Ordering::Relaxed) as usize;
+                    if quic {
+                        // 各包错开发送，后面的包到得更晚，但仍早于播放时间
+                        burst -= (burst / FRAME).saturating_sub(1) * SPACING;
+                    }
                     let mut pcm = vec![0i16; FRAME];
+                    let lost = expected.map_or(0, |at| audio.ts.saturating_sub(at) / FRAME as u64);
+                    for i in 0..lost.min(CONCEAL) {
+                        if decoder.decode(&[], &mut pcm, false).is_ok() {
+                            let ts = audio.ts - (lost - i) * FRAME as u64;
+                            lock(&shared.playout).conceal(pcm.clone(), ts);
+                        }
+                    }
+                    expected = Some(audio.ts + FRAME as u64);
                     // 静音包也要解码，保持解码器状态连续。
                     match decoder.decode(audio.payload, &mut pcm, false) {
                         Ok(FRAME) => {}
@@ -340,27 +389,40 @@ async fn session(shared: &Shared, server: &Server, name: &str) -> End {
                     if audio.muted {
                         pcm.fill(0);
                     }
-                    let burst = shared.burst.load(Ordering::Relaxed) as usize;
                     lock(&shared.playout).push(pcm, audio.ts, burst);
                 }
-                Message::Text(text) => {
+                Incoming::Text(text) => {
                     let Ok(info) = serde_json::from_str::<Value>(&text) else {
                         continue;
                     };
-                    if control(shared, &info, clock) {
+                    if control(shared, &info, clock, quic) {
+                        if let Some(params) = info["params"].as_object() {
+                            *lock(&known) = params.keys().cloned().collect();
+                        }
                         shared.changed.store(true, Ordering::Release);
                         ready.notify_one();
                     }
+                    if quic && info["type"] == "status" {
+                        let total = receiver.lost() + info["lost"].as_u64().unwrap_or(0);
+                        losses.push_back(total.saturating_sub(missing).min(25));
+                        missing = total;
+                        if losses.len() > LOSSY.1 {
+                            losses.pop_front();
+                        }
+                        if losses.iter().sum::<u64>() >= LOSSY.0 {
+                            return End::Lossy;
+                        }
+                    }
                 }
-                Message::Close(frame) => {
-                    return match frame.map(|f| u16::from(f.code)) {
+                Incoming::Closed(code) => {
+                    return match code {
                         Some(4001) => End::Fatal("已在其他设备上连接"),
                         Some(4002) => End::Fatal("服务端版本不兼容，请更新"),
                         Some(4003) => Error::stale(RELOGIN).into(),
+                        Some(4004) => End::Full,
                         _ => "连接已断开".into(),
                     }
                 }
-                _ => {}
             }
         }
     };
@@ -376,8 +438,12 @@ async fn session(shared: &Shared, server: &Server, name: &str) -> End {
     }
 }
 
-fn set_message(settings: &Settings) -> String {
+/// `known` 是服务器支持的参数，旧版服务端会拒绝不认识的参数。
+fn set_message(settings: &Settings, known: &[String]) -> String {
     let mut m = json!({"type": "set", "params": settings.params});
+    if let Some(params) = m["params"].as_object_mut() {
+        params.retain(|name, _| known.contains(name));
+    }
     if !settings.model.is_empty() {
         m["model"] = json!(settings.model);
         m["index"] = json!(settings.index);
@@ -393,17 +459,23 @@ struct Status {
     error: String,
     notice: String,
     infer_ms: f32,
+    slow: bool,
+    lag_ms: u32,
     model: String,
 }
 
 /// 处理控制消息，返回 true 表示可以开始发送音频。
-fn control(shared: &Shared, info: &Value, clock: Instant) -> bool {
+fn control(shared: &Shared, info: &Value, clock: Instant, quic: bool) -> bool {
     let kind = info["type"].as_str().unwrap_or("");
     let mut s = lock(&shared.snapshot);
     match kind {
         "pong" => {
             if let Some(t) = info["t"].as_u64() {
-                s.rtt_ms = Some((clock.elapsed().as_millis() as u64).saturating_sub(t) as u32);
+                let rtt = (clock.elapsed().as_millis() as u64).saturating_sub(t) as u32;
+                s.rtt_ms = Some(rtt);
+                if !quic {
+                    lock(&shared.playout).set_rtt(rtt); // TCP 丢包后需要等待重传
+                }
             }
         }
         "error" => {
@@ -421,9 +493,11 @@ fn control(shared: &Shared, info: &Value, clock: Instant) -> bool {
                     .burst
                     .store(ms * RATE as u64 / 1000, Ordering::Relaxed);
             }
+            shared.lag.store(status.lag_ms, Ordering::Relaxed);
             s.engine = status.engine;
             s.engine_error = status.error;
             s.infer_ms = status.infer_ms;
+            s.slow = status.slow;
             s.model = status.model;
             // 设置被拒绝的提示保留到下一次设置成功。
             if kind != "status" || !status.notice.is_empty() {

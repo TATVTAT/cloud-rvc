@@ -9,9 +9,18 @@ from pathlib import Path
 from aiohttp import web
 
 from .app import Service, build_app
-from .engine.supervisor import Engine
 from .models import ModelStore
+from .seats import Seats
 from .settings import Secrets, Settings
+
+
+def client_limit(text: str) -> int | None:
+    text = text.strip()
+    if not text:
+        return None
+    if not (text.isascii() and text.isdigit() and 1 <= int(text) <= 32):
+        raise ValueError("MAX_CLIENTS 应为 1 到 32 的整数，留空自动")
+    return int(text)
 
 
 def main() -> None:
@@ -27,10 +36,12 @@ def main() -> None:
     parser.add_argument("--fake", action="store_true", help="模拟推理，仅用于开发测试")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    logging.getLogger("aiohttp.access").setLevel(logging.WARNING)
+    for name in ("aiohttp.access", "quic"):
+        logging.getLogger(name).setLevel(logging.WARNING)
 
     settings = Settings(Path(args.data))
     try:
+        limit = client_limit(os.environ.get("MAX_CLIENTS", ""))
         secret = Secrets(settings.dir, os.environ.get("PASSWORD", ""))
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
@@ -42,10 +53,11 @@ def main() -> None:
         return
 
     context, fingerprint = settings.tls()
-    service = Service(settings, secret, ModelStore(Path(args.models)), Engine(fake=args.fake), fingerprint)
+    store = ModelStore(Path(args.models))
+    service = Service(settings, secret, store, Seats(settings, store, limit, args.fake), fingerprint)
     password = "配置文件中的 PASSWORD" if secret.chosen else secret.password
     print(f"密码：{password}\n已启动。在客户端填写“服务器地址:端口”（默认 8443）和密码", flush=True)
-    web.run_app(build_app(service), host=args.host, port=args.port, ssl_context=context, print=None)
+    web.run_app(build_app(service, args.host, args.port), host=args.host, port=args.port, ssl_context=context, print=None)
 
 
 if __name__ == "__main__":

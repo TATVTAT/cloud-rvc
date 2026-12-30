@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import datetime as dt
 import hmac
 import json
 import os
 import secrets
 import ssl
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from cryptography import x509
@@ -17,19 +19,21 @@ from cryptography.x509.oid import NameOID
 
 from .login import LETTERS
 
-# 名称: (默认值, 最小值, 最大值, 类型)
+# 名称: (默认值, 最小值, 最大值, 类型)，与官方实时界面相同
 PARAMS = {
-    "pitch": (0.0, -24.0, 24.0, float),
-    "formant": (0.0, -5.0, 5.0, float),
+    "pitch": (0.0, -16.0, 16.0, float),
+    "formant": (0.0, -2.0, 2.0, float),
     "index_rate": (0.0, 0.0, 1.0, float),
-    "rms_mix": (0.5, 0.0, 1.0, float),
+    "rms_mix": (0.0, 0.0, 1.0, float),
     "threshold": (-60.0, -60.0, 0.0, float),
-    "block_ms": (240, 100, 1000, int),
-    "crossfade_ms": (50, 20, 150, int),
-    "extra_ms": (2000, 500, 5000, int),
+    "block_ms": (250, 20, 1500, int),
+    "crossfade_ms": (50, 10, 150, int),
+    "extra_ms": (2500, 50, 5000, int),
+    "input_denoise": (False, False, True, bool),
+    "output_denoise": (False, False, True, bool),
 }
 # 修改后需要重新加载模型
-RELOAD_PARAMS = {"block_ms", "crossfade_ms", "extra_ms"}
+RELOAD_PARAMS = ("block_ms", "crossfade_ms", "extra_ms")
 
 
 def validate_params(values: dict) -> dict:
@@ -40,13 +44,13 @@ def validate_params(values: dict) -> dict:
         if name not in PARAMS:
             raise ValueError(f"未知参数：{name}")
         _, low, high, kind = PARAMS[name]
-        if isinstance(value, bool) or not isinstance(value, (int, float)):
-            raise ValueError(f"{name} 必须是数字")
+        if isinstance(value, bool) != (kind is bool) or not isinstance(value, (int, float)):
+            raise ValueError(f"{name} 必须是{'布尔值' if kind is bool else '数字'}")
         if not low <= value <= high:  # NaN 也会被拒绝
             raise ValueError(f"{name} 必须在 {low} 到 {high} 之间")
         value = kind(value)
-        if name == "block_ms":
-            value = round(value / 20) * 20  # 取整到 20 ms 一包
+        if name in RELOAD_PARAMS:
+            value = round(value / 10) * 10  # RVC 以 10 ms 为单位
         out[name] = value
     return out
 
@@ -123,31 +127,41 @@ class Secrets:
         return hmac.compare_digest(key.encode(), self.key.encode())
 
 
+@dataclass
+class Choice:
+    """客户端选择的模型、索引和参数。"""
+
+    model: str = ""
+    index: str = "auto"
+    params: dict = field(default_factory=lambda: {name: spec[0] for name, spec in PARAMS.items()})
+
+
 class Settings:
     def __init__(self, data_dir: Path):
         self.dir = Path(data_dir)
         self.dir.mkdir(parents=True, exist_ok=True)
         self._file = self.dir / "settings.json"
+        self.cert, self.cert_key = self.dir / "cert.pem", self.dir / "key.pem"
         try:
             saved = json.loads(self._file.read_text("utf-8"))
         except (FileNotFoundError, json.JSONDecodeError):
             saved = {}
-        self.model: str = saved.get("model", "")
-        self.index: str = saved.get("index", "auto")
-        self.params = {name: spec[0] for name, spec in PARAMS.items()}
+        last = Choice(saved.get("model", ""), saved.get("index", "auto"))
         for name, value in saved.get("params", {}).items():
             try:
-                self.params.update(validate_params({name: value}))
+                last.params.update(validate_params({name: value}))
             except ValueError:
                 pass
-        self.save()
+        self.remember(last)
 
-    def save(self) -> None:
-        body = {"model": self.model, "index": self.index, "params": self.params}
-        _write_private(self._file, json.dumps(body, ensure_ascii=False, indent=2).encode())
+    def remember(self, choice: Choice) -> None:
+        """保存最近一次的选择，用于提前加载模型。"""
+        self.last = copy.deepcopy(choice)
+        body = json.dumps(asdict(choice), ensure_ascii=False, indent=2)
+        _write_private(self._file, body.encode())
 
     def tls(self) -> tuple[ssl.SSLContext, str]:
-        cert, key = self.dir / "cert.pem", self.dir / "key.pem"
+        cert, key = self.cert, self.cert_key
         if not (cert.exists() and key.exists()):
             self._create_certificate(cert, key)
         fingerprint = x509.load_pem_x509_certificate(cert.read_bytes()).fingerprint(hashes.SHA256()).hex()

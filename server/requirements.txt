@@ -1,6 +1,7 @@
 # uv pip compile requirements.in --python-version 3.12 --python-platform x86_64-manylinux_2_28 --torch-backend cu128 --no-annotate -o requirements.txt
 aiohappyeyeballs==2.7.1
 aiohttp==3.14.5
+aioquic==1.10.0
 aiosignal==1.4.0
 attrs==26.1.0
 audioread==3.1.0
@@ -50,12 +51,15 @@ platformdirs==4.16.0
 pooch==1.9.0
 propcache==0.5.4
 pycparser==3.12
+pylsqpack==1.2.1
+pyopenssl==26.5.1
 pyyaml==6.0.5
 regex==2026.12.31
 requests==2.34.2
 safetensors==0.8.0
 scikit-learn==1.10.0
 scipy==1.17.1
+service-identity==26.1.0
 setuptools==80.10.2
 soundfile==0.14.0
 soxr==1.2.0

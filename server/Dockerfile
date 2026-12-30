@@ -18,7 +18,7 @@ RUN chmod +x /entrypoint.sh && useradd -u 1000 -m rvc \
  && printf '#!/bin/sh\nexec /entrypoint.sh password "$@"\n' > /usr/local/bin/password && chmod +x /usr/local/bin/password
 
 ENV CLOUD_RVC_DATA=/data CLOUD_RVC_MODELS=/models NUMBA_CACHE_DIR=/tmp/numba
-EXPOSE 8443
+EXPOSE 8443/tcp 8443/udp
 VOLUME /data
 HEALTHCHECK --interval=30s --timeout=5s --start-period=1m \
   CMD curl -fsk https://127.0.0.1:8443/healthz || exit 1

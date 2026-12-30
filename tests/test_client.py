@@ -1,5 +1,6 @@
 """测试客户端核心库，需先在 clients/ 运行 cargo build --release -p cloud-rvc-core。"""
 
+import asyncio
 import json
 import re
 import socket
@@ -7,13 +8,14 @@ import subprocess
 import sys
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 import pytest
 
 from cloud_rvc import protocol as P
 from conftest import ROOT, free_port
-from stream_client import read_audio, write_wav
+from stream_client import StreamClient, read_audio, write_wav
 
 EXE = ROOT / "clients" / "target" / "release" / ("cloud-rvc-file" + (".exe" if sys.platform == "win32" else ""))
 pytestmark = pytest.mark.skipif(not EXE.exists(), reason="client not built")
@@ -46,8 +48,8 @@ def assert_no_raw_voice(out):
 
 
 def test_converts(server, tmp_path):
-    report, out = run(tmp_path, stored(server()), 4)
-    assert report.startswith("OK") and "underruns 0 reconnects 0" in report
+    report, out = run(tmp_path, stored(server()), 4, {"params": {"block_ms": 100}})
+    assert report.startswith("OK") and "over QUIC" in report and "underruns 0 reconnects 0" in report
     assert int(re.search(r"delay (\d+)", report)[1]) < 300
     pcm = read_audio(str(out))
     assert 0.05 < np.abs(pcm[24000:]).max() < 0.5
@@ -57,7 +59,7 @@ def test_converts(server, tmp_path):
 def test_client_owns_settings(server, tmp_path):
     s = server(model=False)
     (s.models / "voice.pth").write_bytes(b"PK-fake")
-    params = {"block_ms": 200, "pitch": 5, "threshold": -50}
+    params = {"block_ms": 200, "pitch": 5, "threshold": -50, "input_denoise": True}
     report, _ = run(tmp_path, stored(s), 2, {"model": "voice.pth", "params": params})
     assert report.startswith("OK") and "model voice.pth" in report
     saved = json.loads((s.data / "settings.json").read_text("utf-8"))
@@ -97,6 +99,73 @@ def test_login_at_another_service(tmp_path):
         threading.Thread(target=serve, daemon=True).start()
         report, _ = run(tmp_path, {"address": f"127.0.0.1:{other.getsockname()[1]}", "password": "x"}, 1)
         assert "不是 cloud-rvc 服务" in report
+
+
+class Cable:
+    """转发到服务器的网线，可以拔掉。"""
+
+    def __init__(self, port):
+        self.port, self.plugged, self.pairs = port, True, []
+        self.listener = socket.create_server(("127.0.0.1", 0))
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def _accept(self):
+        while True:
+            near, _ = self.listener.accept()
+            if not self.plugged:
+                near.close()
+                continue
+            far = socket.create_connection(("127.0.0.1", self.port))
+            self.pairs.append((near, far))
+            for a, b in ((near, far), (far, near)):
+                threading.Thread(target=self._copy, args=(a, b), daemon=True).start()
+
+    @staticmethod
+    def _copy(a, b):
+        try:
+            while data := a.recv(65536):
+                b.sendall(data)
+            b.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def unplug(self):
+        self.plugged = False
+        for pair in self.pairs:
+            for end in pair:
+                end.shutdown(socket.SHUT_RDWR)
+        self.pairs.clear()
+
+
+def test_waits_for_a_seat(server, tmp_path):
+    """断线后名额被占用时等待空位，不会挤掉别人；第一次连接就满员时直接结束。"""
+    s = server(MAX_CLIENTS="1", CLOUD_RVC_HOLD="0.5")
+    cable, events = Cable(s.port), []
+
+    async def other():
+        await asyncio.sleep(6)
+        cable.unplug()
+        await asyncio.sleep(1.5)
+        b = StreamClient(s.login(), lambda *x: None, on_state=lambda kind, info: events.append(kind))
+        task = asyncio.create_task(b.run())
+        await asyncio.wait_for(b.connected.wait(), 5)
+        cable.plugged = True
+        assert "FATAL 人数已满" in (await asyncio.to_thread(run, tmp_path / "late", stored(s), 1))[0]
+        await asyncio.sleep(3)
+        assert b.connected.is_set() and not task.done()
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        events.append("left")
+
+    (tmp_path / "late").mkdir()
+    with ThreadPoolExecutor() as pool:
+        waiting = pool.submit(lambda: asyncio.run(other()))
+        report, out = run(tmp_path, stored(s, port=cable.listener.getsockname()[1]), 19)
+        waiting.result()
+    assert report.startswith("OK") and "reconnects 0" not in report and events[-1] == "left"
+    pcm = np.abs(read_audio(str(out))).reshape(19, -1).max(axis=1)
+    assert pcm[2] > 0.05 and not pcm[7] and pcm[-1] > 0.05  # 变声、静音、恢复
+    assert_no_raw_voice(out)
 
 
 def test_restart_and_crash(server, tmp_path):

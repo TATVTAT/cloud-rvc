@@ -11,6 +11,8 @@ use serde_json::{json, Value};
 
 use crate::data_dir;
 
+const LOG_LIMIT: u64 = 1024 * 1024;
+
 /// 手机上用 Unix 套接字；Windows 仅用于测试，改用本机端口。
 #[cfg(unix)]
 mod socket {
@@ -72,7 +74,7 @@ pub fn watch() {
     }
 }
 
-fn ask(request: &[u8]) -> Result<String, String> {
+pub fn ask(request: &[u8]) -> Result<String, String> {
     let mut answer = String::new();
     // 启动服务最多需要一分多钟，其他请求在 30 秒内完成。
     let slow = serde_json::from_slice::<Value>(request).is_ok_and(|r| r["cmd"] == "service");
@@ -123,19 +125,47 @@ pub fn log(text: impl std::fmt::Display) {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    eprintln!(
-        "{:02}:{:02}:{:02}Z {text}",
-        now / 3600 % 24,
-        now / 60 % 60,
-        now % 60
-    );
+    if let Some(mut file) = log_file() {
+        let _ = writeln!(
+            file,
+            "{:02}:{:02}:{:02}Z {text}",
+            now / 3600 % 24,
+            now / 60 % 60,
+            now % 60
+        );
+    }
 }
 
-pub fn log_file() -> std::io::Result<File> {
-    OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(data_dir().join("log.txt"))
+/// 关闭“记录日志”后返回 None。
+pub fn log_file() -> Option<File> {
+    if crate::worker::silent() {
+        return None;
+    }
+    let path = data_dir().join("log.txt");
+    if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > LOG_LIMIT) {
+        let _ = std::fs::rename(&path, data_dir().join("log.old.txt"));
+    }
+    OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
+/// 虚拟麦克风进程可能正在写入 log.txt，因此只清空内容。
+pub fn clear_log() -> std::io::Result<()> {
+    let (log, old) = (data_dir().join("log.txt"), data_dir().join("log.old.txt"));
+    if old.exists() {
+        std::fs::remove_file(old)?;
+    }
+    if log.exists() {
+        std::fs::write(log, "")?;
+    }
+    Ok(())
+}
+
+/// 用副本替换 log.txt，使正在写入的进程不再影响它。
+pub fn close_log() {
+    let (log, copy) = (data_dir().join("log.txt"), data_dir().join("log.tmp"));
+    if std::fs::copy(&log, &copy).is_ok() {
+        let _ = std::fs::rename(copy, log);
+    }
 }
 
 /// 后台程序的单实例锁，None 表示已被占用。
@@ -160,15 +190,12 @@ fn data_lock() -> std::io::Result<Option<File>> {
 }
 
 fn start_daemon() -> std::io::Result<()> {
-    // 每次启动新建日志，保留上一份。
-    let log = data_dir().join("log.txt");
-    let _ = std::fs::rename(&log, data_dir().join("log.old.txt"));
     let mut command = Command::new(std::env::current_exe()?);
     command
         .arg("daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(log_file()?);
+        .stderr(log_file().map_or(Stdio::null(), Stdio::from));
     detach(&mut command);
     command.spawn().map(|_| ())
 }
@@ -182,10 +209,15 @@ fn detach(command: &mut Command) {
     // DETACHED_PROCESS
 }
 
+pub fn log_panics() {
+    std::panic::set_hook(Box::new(|info| log(info)));
+}
+
 /// worker 崩溃后自动重启，期间虚拟麦克风保持静音。
 pub fn daemon() {
     let Ok(Some(_lock)) = data_lock() else { return };
     leave_app();
+    log_panics();
     loop {
         let worker =
             std::env::current_exe().and_then(|exe| Command::new(exe).arg("worker").status());

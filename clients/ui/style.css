@@ -122,6 +122,7 @@
 
 html {
   height: 100%;
+  overflow: clip; /* 换页动画超出屏幕时，浏览器不缩小整个界面 */
   font-size: 16px;
   color-scheme: light;
 }
@@ -165,6 +166,10 @@ h2 {
 #busy-hint {
   color: var(--muted-foreground);
   font-size: 13px;
+}
+
+.hint.wrong {
+  color: var(--destructive);
 }
 
 svg {
@@ -630,6 +635,13 @@ section {
   grid-template-columns: 76px minmax(0, 1fr);
 }
 
+/* 实际使用的索引，与下拉框对齐 */
+#index-note {
+  grid-column: 2;
+  margin: -6px 0 4px;
+  overflow-wrap: anywhere;
+}
+
 #files li {
   display: flex;
   align-items: center;
@@ -808,6 +820,27 @@ input[type=range]:focus-visible::-webkit-slider-thumb {
 .slider input[type=number]:focus {
   border-color: var(--ring);
   box-shadow: 0 0 0 1px var(--ring);
+}
+
+.slider.off > span,
+.slider.off .rail,
+.slider.off input[type=number] {
+  opacity: .4;
+}
+
+.slider.off .grip {
+  display: none;
+}
+
+#switches {
+  margin-top: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+#switches .line {
+  min-height: 44px;
+  cursor: pointer;
 }
 
 input[type=number]::-webkit-inner-spin-button {
@@ -1026,6 +1059,10 @@ input[type=number]::-webkit-inner-spin-button {
   padding-right: 64px;
 }
 
+.masked {
+  -webkit-text-security: disc;
+}
+
 /* 隐藏 Windows 自带的显示密码按钮 */
 .with-button input::-ms-reveal {
   display: none;
@@ -1174,35 +1211,16 @@ input[type=number]::-webkit-inner-spin-button {
 }
 
 .pick .input:checked,
-#system:checked {
+.line .input:checked {
   background: var(--pick);
   border-color: var(--pick);
   color: var(--background);
 }
 
-#apps:not([open]) > div {
-  translate: 0 24px;
-}
-
-#apps > div {
-  scale: none;
-  inset: 0;
-  width: 100%;
-  transform: none;
-  translate: 0 0;
-  transition: translate .25s cubic-bezier(.2, 0, 0, 1);
-  max-width: none !important;
-  max-height: none;
-  height: 100%;
-  border-radius: 0;
-  background: var(--background);
-  padding: calc(20px + env(safe-area-inset-top)) 28px calc(16px + env(safe-area-inset-bottom));
-}
-
-#apps #search {
-  height: 44px;
-  padding: 0 14px;
-  font-size: 16px;
+.pick img {
+  flex: none;
+  width: 36px;
+  height: 36px;
 }
 
 .line {
@@ -1212,19 +1230,17 @@ input[type=number]::-webkit-inner-spin-button {
   min-height: 40px;
 }
 
-#apps > div:focus {
-  outline: none;
+/* 输入法弹出时让出位置，避免挡住“连接” */
+@media (max-height: 560px) {
+  .android #page-connect:not([hidden]) ~ footer {
+    display: none;
+  }
 }
 
-#apps footer .btn {
-  flex: 1;
-  height: 44px;
-  border: 0;
-  border-radius: 12px;
-  background: linear-gradient(100deg, #2446b8, #3570d6);
-  color: #fff;
-  font-size: 15px;
-  font-weight: 600;
+/* 没有底部按钮时，提示不能被系统手势条挡住 */
+body:has(> footer[hidden]) #notice {
+  height: calc(44px + env(safe-area-inset-bottom));
+  margin-top: calc(-44px - env(safe-area-inset-bottom));
 }
 
 /* 手机底部按钮 */
@@ -1391,8 +1407,265 @@ body > footer #toggle.on {
 }
 
 .android #trace {
-  height: 60px;
+  height: clamp(60px, 15vh, 128px);
   margin-top: 8px;
+}
+
+/* 手机子页面的状态带 */
+.android #band.small {
+  padding: calc(6px + env(safe-area-inset-top)) 28px 6px;
+}
+
+.small #top {
+  align-items: center;
+  min-height: 44px;
+}
+
+.small #back {
+  margin-block: 0;
+}
+
+.small #title {
+  flex: none;
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 600;
+}
+
+.android .small #status {
+  min-height: 0;
+  text-align: end;
+}
+
+.android .small #state {
+  font-size: 13px;
+  line-height: 18px;
+}
+
+#band.small #detail {
+  margin: 0;
+  font-size: 12px;
+  line-height: 16px;
+  font-variant-numeric: tabular-nums;
+  -webkit-line-clamp: 1;
+}
+
+/* 手机主页的入口 */
+#entries {
+  padding: 6px 0;
+}
+
+#entries button {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  width: 100%;
+  min-height: 74px;
+  padding: 10px 24px 10px 28px;
+  font-size: 16px;
+  line-height: 24px;
+  font-weight: 600;
+  text-align: start;
+  transition: background-color .12s;
+}
+
+#entries button + button::before {
+  content: "";
+  position: absolute;
+  inset: 0 28px auto 66px; /* 与文字对齐 */
+  border-top: 1px solid var(--border);
+}
+
+#entries button:active {
+  background: color-mix(in srgb, var(--foreground) 6%, transparent);
+}
+
+#entries button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: -2px;
+}
+
+#entries span {
+  flex: 1;
+  min-width: 0;
+}
+
+#entries small {
+  display: block;
+  overflow: hidden;
+  color: var(--muted-foreground);
+  font-size: 13px;
+  line-height: 20px;
+  font-weight: 400;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+#entries small.need {
+  color: var(--pick-ink);
+}
+
+#entries svg {
+  flex: none;
+  width: 22px;
+  height: 22px;
+}
+
+#entries svg:last-child {
+  width: 18px;
+  height: 18px;
+  margin-inline-start: -6px;
+  color: var(--muted-foreground);
+}
+
+#e-icons {
+  flex: none;
+  display: flex;
+  gap: 6px;
+}
+
+#e-icons img {
+  width: 24px;
+  height: 24px;
+}
+
+/* 手机换页时遮住状态带增减的部分，随动画收起 */
+.android #band::after {
+  content: "";
+  position: absolute;
+  z-index: 1;
+  inset: 100% 0 auto;
+  height: var(--gap, 0);
+  background: var(--band);
+  transform: scaleY(0);
+  transform-origin: top;
+  pointer-events: none;
+}
+
+.android #band.grow::after {
+  inset: auto 0 0;
+  background: var(--background);
+  transform-origin: bottom;
+}
+
+.android #band.grow ~ main {
+  z-index: 2;
+}
+
+/* 手机子页面 */
+.android main {
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.android #page-main {
+  padding-bottom: 0;
+}
+
+.android #page-general .head,
+.android #page-performance .head,
+.android .small ~ #page-connect h1 {
+  display: none;
+}
+
+#page-general section,
+#page-performance section {
+  padding: 14px 28px 22px;
+}
+
+.android #page-general .slider,
+.android #page-performance .slider {
+  padding: 10px 0 8px;
+}
+
+#page-voices {
+  display: flex;
+  overflow: hidden;
+}
+
+/* 列表滚动，.index文件固定在底部 */
+#page-voices #voices {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  padding: 12px 0 0;
+  background: none;
+}
+
+#page-voices .head,
+#page-voices #busy-hint,
+#page-voices #progress {
+  flex: none;
+  margin-inline: 28px;
+}
+
+#page-voices #models-view,
+#page-voices #files {
+  flex: 1;
+  min-height: 0;
+  margin: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+#page-voices #models-view {
+  padding: 0 18px 12px;
+}
+
+#page-voices #files {
+  padding: 0 28px 12px;
+}
+
+#page-voices #index-row {
+  flex: none;
+  margin: 0;
+  padding: 10px 28px;
+  border-top: 1px solid var(--border);
+  background: var(--side);
+}
+
+#page-voices #index-note {
+  margin: -6px 0 0;
+}
+
+#page-apps:not([hidden]) {
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+#find {
+  flex: none;
+  padding: 16px 28px 8px;
+}
+
+#find #search {
+  width: 100%;
+  height: 42px;
+  padding: 0 14px;
+  font-size: 15px;
+}
+
+#find .line {
+  margin-top: 6px;
+}
+
+#page-apps .pick {
+  flex: 1;
+  padding: 0 28px;
+  border-top: 1px solid var(--border);
+}
+
+/* 应用较多时，只排版可见的部分 */
+#page-apps .pick label {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 65px;
+}
+
+#page-apps > .hint {
+  flex: none;
+  padding: 12px 28px;
+  border-top: 1px solid var(--border);
 }
 
 .android .btn[data-size=sm] {

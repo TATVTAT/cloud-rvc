@@ -79,8 +79,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let s = client.snapshot();
     println!(
-        "OK loaded {loaded:.1}s delay {} p95 {} rtt {:?} underruns {} reconnects {} infer {} model {} notice {:?}",
-        at(50), at(95), s.rtt_ms, s.underruns, s.reconnects, s.infer_ms, s.model, s.notice
+        "OK loaded {loaded:.1}s delay {} p95 {} rtt {:?} underruns {} reconnects {} infer {} model {} notice {:?} over {}",
+        at(50), at(95), s.rtt_ms, s.underruns, s.reconnects, s.infer_ms, s.model, s.notice, s.protocol
     );
     let bytes: Vec<u8> = played.iter().flat_map(|x| x.to_le_bytes()).collect();
     let mut out = Vec::with_capacity(44 + bytes.len());

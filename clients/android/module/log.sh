@@ -30,6 +30,7 @@ state() {
   echo
   ps -A -o PID,PPID,USER,STIME,NAME | grep cloud-rvc
 }
+notices() { dumpsys notification | grep -E 'cloud_rvc|id=5396035'; }
 records() { dumpsys media.metrics | grep -iE 'audio\.?record' | tail -n 150; }
 messages() { logcat -d -b main,system,crash -v time | grep -iE 'audio|submix|cloud.?rvc|RECORD_AUDIO' | tail -n 6000; }
 
@@ -43,6 +44,7 @@ messages() { logcat -d -b main,system,crash -v time | grep -iE 'audio|submix|clo
   part "dumpsys media.audio_policy" dumpsys media.audio_policy
   part "dumpsys media.audio_flinger" dumpsys media.audio_flinger
   part "media.metrics" records
+  part "dumpsys notification" notices
   part logcat messages
 } | sed -E 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/(MAC)/g' > "$out"
 echo "已保存：$out（$(($(wc -c < "$out") / 1024)) KB）"

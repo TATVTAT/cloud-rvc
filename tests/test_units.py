@@ -1,10 +1,15 @@
+import pickle
+import zipfile
+
 import numpy as np
 import pytest
 
 from cloud_rvc import protocol as P
+from cloud_rvc.__main__ import client_limit
 from cloud_rvc.codec import Decoder, Encoder
 from cloud_rvc.login import canonical
-from cloud_rvc.models import ModelStore
+from cloud_rvc.models import ModelStore, model_version
+from cloud_rvc.seats import Seats
 from cloud_rvc.settings import Secrets, Settings, validate_params
 
 
@@ -28,8 +33,9 @@ def test_decoder_rejects_garbage():
 
 
 def test_params():
-    assert validate_params({"block_ms": 111, "pitch": 12}) == {"block_ms": 120, "pitch": 12.0}
-    for bad in ({"x": 1}, {"pitch": 99}, {"pitch": "1"}, {"pitch": True}, {"pitch": float("nan")}, []):
+    values = {"block_ms": 254, "crossfade_ms": 150, "extra_ms": 51, "pitch": 12, "input_denoise": True}
+    assert validate_params(values) == {**values, "block_ms": 250, "extra_ms": 50}
+    for bad in ({"x": 1}, {"pitch": 99}, {"pitch": "1"}, {"pitch": True}, {"pitch": float("nan")}, {"input_denoise": 1}, []):
         with pytest.raises(ValueError):
             validate_params(bad)
 
@@ -62,7 +68,14 @@ def test_damaged_files(tmp_path):
     (tmp_path / "secrets.json").write_bytes(b"")
     (tmp_path / "settings.json").write_bytes(b"{")
     assert len(Secrets(tmp_path).password) == 14
-    assert Settings(tmp_path).model == ""
+    assert Settings(tmp_path).last.model == ""
+
+
+def test_client_limit():
+    assert [client_limit(x) for x in ("", " 6 ")] == [None, 6]
+    for bad in ("0", "33", "-1", "two", "２"):
+        with pytest.raises(ValueError):
+            client_limit(bad)
 
 
 def test_model_matching(tmp_path):
@@ -72,7 +85,8 @@ def test_model_matching(tmp_path):
         (tmp_path / name).parent.mkdir(exist_ok=True)
         (tmp_path / name).write_bytes(b"x")
     found = {name: store.match_index(name) for name in store.models()}
-    assert found == {"alice.pth": "added_IVF1_Flat_alice_v2.index", "bob.pth": "", "folder/x.pth": "folder/added_other.index"}
+    assert found == {"alice.pth": ("added_IVF1_Flat_alice_v2.index", ""), "bob.pth": ("", ""),
+                     "folder/x.pth": ("folder/added_other.index", "")}
     for bad in ("../secret.pth", "nope.pth", str(tmp_path / "alice.pth")):
         with pytest.raises(ValueError):
             store.path(bad)
@@ -86,11 +100,53 @@ def test_upload_names(tmp_path, name):
     assert ModelStore(tmp_path).upload_path("../../ok.pth") == tmp_path / "ok.pth"
 
 
+def index(size):
+    return b"IwFl" + size.to_bytes(4, "little") + b"rest"
+
+
+def model(path, version, zipped=True):
+    """与 torch.save 的结构相同。"""
+    body = {"weight": {"a": "v1"}, "config": [1, 2], "sr": "48k", **({"version": version} if version else {})}
+    if zipped:
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("name/data.pkl", pickle.dumps(body, 2))
+    else:
+        path.write_bytes(b"".join(pickle.dumps(part, 2) for part in (0x1950A86A20F9469CFC6C, 1001, {}, body)))
+
+
+def test_limit_follows_free_memory(tmp_path):
+    def limit(free, fixed=None):
+        seats = Seats(Settings(tmp_path), ModelStore(tmp_path), fixed)
+        seats.fit(int(free))
+        return seats.limit
+
+    assert [limit(free) for free in (22e9, 5e9, 3e9, 0.5e9)] == [4, 4, 2, 1]
+    assert limit(3e9, 6) == 6
+
+
+def test_versions(tmp_path):
+    for zipped in (True, False):
+        for version, expected in (("v2", "v2"), ("v1", "v1"), (None, "v1")):
+            model(tmp_path / "x.pth", version, zipped)
+            assert model_version(tmp_path / "x.pth") == expected
+    (tmp_path / "x.pth").write_bytes(b"PK-fake")
+    assert model_version(tmp_path / "x.pth") == ""
+    # 只匹配格式相同的索引
+    store = ModelStore(tmp_path)
+    model(tmp_path / "x.pth", "v2")
+    (tmp_path / "x.index").write_bytes(index(256))
+    assert store.match_index("x.pth") == ("", "x.index")
+    (tmp_path / "x_v2_long.index").write_bytes(index(768))
+    assert store.match_index("x.pth") == ("x_v2_long.index", "")
+    listed = {f["name"]: (f["version"], f.get("match")) for f in store.listing()}
+    assert listed == {"x.pth": ("v2", "x_v2_long.index"), "x.index": ("v1", None), "x_v2_long.index": ("v2", None)}
+
+
 def test_index_of_other_rvc_version_is_reported(tmp_path):
     from cloud_rvc.engine.worker import index_problem
 
     path = tmp_path / "x.index"
-    path.write_bytes(b"IwFl" + (256).to_bytes(4, "little") + b"rest")
+    path.write_bytes(index(256))
     assert index_problem(str(path), "v1") == ""
     assert "v1 格式" in index_problem(str(path), "v2")
     path.write_bytes(b"x")
@@ -111,3 +167,27 @@ def test_noise_gate():
     np.testing.assert_allclose(out[14880:24000], voice[14880:24000], atol=1e-6)
     assert np.abs(np.diff(out[24000:])).max() < 0.02  # 关闭时没有爆音
     np.testing.assert_array_equal(NoiseGate().process(noise, -60.0), noise)
+
+
+@pytest.mark.parametrize("size", [960, 4800])
+def test_input_denoise_joins_blocks(size):
+    from cloud_rvc.engine.worker import InputDenoiser
+
+    t = np.arange(48000, dtype=np.float32)
+    voice = 0.3 * np.sin(t * 0.03, dtype=np.float32)
+    seen = []
+
+    def gate(pcm, history):
+        seen.append(len(history))
+        return pcm
+
+    blocks = voice.reshape(-1, size)
+    denoiser = InputDenoiser(gate, size, 1920, 24000)
+    out = np.concatenate([denoiser.process(b, 9600 <= i * size < 33600) for i, b in enumerate(blocks)])
+    assert len(out) == len(voice) and set(seen) == {24000} and len(seen) == 24000 // size
+    fade = min(size, 1920)
+    np.testing.assert_array_equal(out[:9600], voice[:9600])
+    # 开启期间只延后 40 ms，衔接处没有变化
+    np.testing.assert_allclose(out[9600 + fade : 33600], voice[7680 + fade : 31680], atol=1e-5)
+    np.testing.assert_array_equal(out[33600 + fade :], voice[33600 + fade :])
+    assert np.abs(np.diff(out)).max() < 0.02  # 开关时没有爆音

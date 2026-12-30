@@ -4,9 +4,11 @@ import base64
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import time
+import urllib.request
 
 import numpy as np
 import pytest
@@ -27,13 +29,27 @@ def kill(pid):
         os.kill(pid, signal.SIGKILL)
 
 
+def alive(pid):
+    if sys.platform == "win32":
+        found = subprocess.run(["tasklist", "/NH", "/FI", f"PID eq {pid}"], capture_output=True)
+        return b"cloud-rvcd" in found.stdout
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+
+
 class Phone:
     def __init__(self, data):
         self.data, self.folder = data, data / "phone"
         self.folder.mkdir(parents=True)
+        self.prop = data / "module.prop"
+        self.prop.write_text("id=cloud_rvc\ndescription=实时变声\nversion=1\n", "utf-8", newline="\n")
         # venv 的 python.exe 会再启动一个进程，这里直接用原解释器
         python = getattr(sys, "_base_executable", sys.executable)
-        self.env = {**os.environ, "CLOUD_RVC_DATA": str(data), "CLOUD_RVC_DOWNLOADS": str(data), "PYTHONIOENCODING": "utf-8",
+        self.env = {**os.environ, "CLOUD_RVC_DATA": str(data), "CLOUD_RVC_DOWNLOADS": str(data),
+                    "CLOUD_RVC_MODULE": str(data), "PYTHONIOENCODING": "utf-8",
                     "CLOUD_RVC_BRIDGE": f"{python}|{ROOT / 'tests' / 'fake_bridge.py'}"}
 
     def __call__(self, cmd, **more):
@@ -72,6 +88,29 @@ class Phone:
     def ready(self):
         return self.wait(lambda s: s["converting"] and s["snapshot"] and s["snapshot"]["engine"] == "ready"
                          and s["snapshot"]["delay_ms"])
+
+    def description(self, expected, seconds=5):
+        """root 管理器模块列表中显示的说明。"""
+        end = time.monotonic() + seconds
+        while (lines := self.prop.read_text("utf-8").splitlines())[1] != f"description={expected}":
+            assert time.monotonic() < end, lines
+            time.sleep(0.05)
+        assert (lines[0], *lines[2:]) == ("id=cloud_rvc", "version=1")
+
+    def notice(self, test, seconds=10):
+        """等待通知的内容满足条件。"""
+        end, cards = time.monotonic() + seconds, []
+        while time.monotonic() < end:
+            file = self.folder / "notice.txt"
+            cards = [line for line in file.read_text("utf-8").splitlines(True) if line.endswith("\n")] if file.exists() else []
+            if cards and cards[-1] != "closed\n" and test(card := json.loads(cards[-1])):
+                return card
+            time.sleep(0.05)
+        raise AssertionError(cards[-3:])
+
+    def click(self, text):
+        card = self.notice(lambda c: text in [name for _, name in c["buttons"]])
+        (self.folder / f"{next(id for id, name in card['buttons'] if name == text)}.click").touch()
 
     def bridges(self):
         return json.loads((self.data / "session.json").read_text())["bridges"]
@@ -247,9 +286,56 @@ def test_model_files(server, phone):
     assert "无效" in upload("bad.pth")["failure"]
     assert phone("upload", files=["private.txt", "../secret.pth"])["error"]["message"] == "文件不存在"
     state = phone("server_state")
-    assert state["files"] == [{"name": "新 模型#1.pth", "size": 5_000_002}] and state["gpu"] == "fake"
+    assert [(f["name"], f["size"]) for f in state["files"]] == [("新 模型#1.pth", 5_000_002)] and state["gpu"] == "fake"
     assert phone("delete_file", name="新 模型#1.pth") is None
     assert phone("server_state")["files"] == []
+
+
+def test_picked_files(server, phone):
+    """系统文件选择器选中的文件由页面发到本机端口。"""
+    s = server(model=False)
+    phone.login(s)
+    body = b"PK" + np.random.default_rng(1).bytes(5_000_000)
+
+    def send(url, data, method="POST"):
+        request = urllib.request.Request(url, data, method=method, headers={"Origin": "https://mui.kernelsu.org"})
+        with urllib.request.urlopen(request, timeout=20) as answer:
+            assert answer.headers["Access-Control-Allow-Origin"] == "*"
+            return answer.status
+
+    def finish():
+        end = time.monotonic() + 20
+        while (status := phone("status")["upload"])["active"]:
+            assert time.monotonic() < end
+        return status
+
+    url = phone("receive", files=["新 模型#1.pth", "二.index"])
+    assert "正在上传" in str(phone("receive", files=["x.pth"])["error"])
+    with pytest.raises(OSError):  # 其他应用不知道随机编号
+        send(url.rsplit("/", 1)[0] + "/guess/0", b"PK" + b"x" * 5_000_000)
+    assert send(url + "/0", None, "OPTIONS") == 204
+    assert send(url + "/0", body) == 200 and send(url + "/1", b"index") == 200
+    assert finish()["done"] == ["新 模型#1.pth", "二.index"]
+    assert (s.models / "新 模型#1.pth").read_bytes() == body
+    with pytest.raises(OSError):  # 上传结束后端口关闭
+        send(url + "/0", b"x")
+    # 服务器拒绝、页面中途关闭
+    url = phone("receive", files=["bad.pth"])
+    send(url + "/0", b"<html>")
+    assert "无效" in finish()["failure"]
+    url = phone("receive", files=["cut.pth"])
+    with socket.create_connection(("127.0.0.1", int(url.split(":")[2].split("/")[0]))) as page:
+        page.sendall(f"POST /{url.rsplit('/', 1)[1]}/0 HTTP/1.1\r\nContent-Length: 9000000\r\n\r\nPK".encode())
+        time.sleep(0.5)
+    assert finish()["failure"]
+    # 取消
+    url = phone("receive", files=["cancel.pth"])
+    with socket.create_connection(("127.0.0.1", int(url.split(":")[2].split("/")[0]))) as page:
+        page.sendall(f"POST /{url.rsplit('/', 1)[1]}/0 HTTP/1.1\r\nContent-Length: 9000000\r\n\r\nPK".encode())
+        time.sleep(0.5)
+        phone("upload_cancel")
+        assert finish()["done"] == []
+    assert [f["name"] for f in phone("server_state")["files"]] == ["新 模型#1.pth", "二.index"]
 
 
 def test_ssh_login(ssh, phone):
@@ -275,7 +361,7 @@ def test_ssh_login(ssh, phone):
     assert login() is None
     config = phone("get_config")
     assert (config["way"], config["address"]) == ("ssh", f"root@127.0.0.1:{ssh.port}")
-    assert config["defaults"]["block_ms"] == 100
+    assert config["defaults"]["block_ms"] == 250
     assert phone("server_state")["files"][0]["name"] == "voice.pth"
     # 会话可以重复使用，不必每次登录
     logins = len([q for q in ssh.asked if q.startswith("password ")])
@@ -380,3 +466,163 @@ def test_reset(server, phone):
     assert config["address"] is None and config["apps"] == [] and config["settings"]["model"] == ""
     assert phone("server_state")["error"]["relogin"]
     assert (s.models / "voice.pth").exists()
+
+
+def test_log(server, phone):
+    log, old = phone.data / "log.txt", phone.data / "log.old.txt"
+    choices = {"apps": ["com.example.chat"], "settings": {}}
+    phone.login(server())
+    assert phone("start") is None
+    assert "microphone for com.example.chat" in log.read_text("utf-8")
+    # 关闭后不再写入，包括正在运行的虚拟麦克风进程
+    phone("set_config", config={**choices, "silent": True})
+    before, bridges = log.read_bytes(), phone.bridges()
+    kill(bridges[-1])
+    phone.wait(lambda _: len(phone.bridges()) == 2 and phone.bridges() != bridges)
+    assert log.read_bytes() == before
+    phone("quit")
+    assert phone("get_config")["silent"]
+    assert log.read_bytes() == before
+    old.write_bytes(before)
+    # 清空日志，并记下最近一条服务端错误的时间
+    assert phone("clear_log", last=12.5) is None
+    assert not old.exists() and phone("get_config")["cleared"] == 12.5
+    phone("clear_log", last=0)
+    phone("set_config", config={**choices, "silent": False})
+    assert phone("get_config")["cleared"] == 12.5
+    assert phone("start") is None
+    assert "microphone for" in log.read_text("utf-8")
+    phone("clear_log", last=0)
+    assert "microphone for" not in log.read_text("utf-8")
+
+
+def test_describes_itself(server, phone):
+    """模块列表中的说明随状态变化。"""
+    phone("status")
+    phone.description("[未连接] 实时变声")
+    phone.login(server())
+    phone.description("[未开始] 实时变声")
+    phone("set_config", config={"apps": ["com.example.chat"], "settings": {"model": "voice.pth"}})
+    phone("start")
+    phone.ready()
+    phone.description("[正在变声：voice] 实时变声")
+    phone("stop")
+    phone.description("[已停止，已静音] 实时变声")
+    phone("quit")
+    phone.description("[未开始] 实时变声")
+    # 断电重启后不保留上次的状态
+    phone.prop.write_text(phone.prop.read_text("utf-8").replace("未开始", "正在变声：voice"), "utf-8", newline="\n")
+    subprocess.run([str(EXE), "boot"], env=phone.env, timeout=30, check=True)
+    phone.description("[未开始] 实时变声")
+    assert not (phone.folder / "notice.txt").exists()
+
+
+def test_notice(server, phone):
+    s = server()
+    (s.models / "other.pth").write_bytes((s.models / "voice.pth").read_bytes())
+    phone.connect(s)
+
+    def configure(**changes):
+        config = {"apps": ["com.example.chat"], "settings": {"model": "voice.pth"}, "notice": True, **changes}
+        assert phone("set_config", config=config) is None
+
+    # 未运行时不显示
+    configure()
+    time.sleep(0.5)
+    assert not (phone.folder / "notice.txt").exists()
+    assert phone("start") is None
+    card = phone.notice(lambda c: c["title"] == "正在变声" and c["brief"])
+    assert card["text"].startswith("voice · ") and card["brief"] in card["text"]
+    assert abs(card["since"] / 1000 - time.time()) < 30
+    # 音调立即生效，界面重新读取设置
+    phone.click("音调")
+    for pitch in ("+1", "+2"):
+        phone.click("+1")
+        phone.notice(lambda c: c["title"] == f"音调设置 {pitch}")
+    phone.click("−1")
+    phone.notice(lambda c: c["title"] == "音调设置 +1" and c["text"] == "正在变声" and c["main"] == "higher")
+    phone.click("完成")
+    phone.notice(lambda c: "音调 +1" in c["text"])
+    assert phone("get_config")["settings"]["params"]["pitch"] == 1 and phone("status")["edits"] == 3
+    # 换模型
+    phone.click("模型")
+    phone.notice(lambda c: (c["title"], c["text"]) == ("voice", "2/2"))
+    phone.click("下个")
+    phone.notice(lambda c: c["title"] == "other" and c["text"].startswith("1/2"))
+    phone.wait(lambda st: st["snapshot"]["model"] == "other.pth" and st["snapshot"]["engine"] == "ready")
+    phone.click("完成")
+    assert phone.notice(lambda c: c["title"] == "正在变声")["text"].startswith("other · ")
+    # 点击通知后打不开模块页面
+    (phone.folder / "lost.click").touch()
+    phone.notice(lambda c: c["text"] == "无法打开模块页面")
+    # 不带 notice 的请求不改变开关
+    phone("set_config", config={"apps": ["com.example.chat"], "settings": {"model": "other.pth"}})
+    assert phone("get_config")["notice"]
+    # 停止后保持静音，退出需要确认
+    phone.click("停止")
+    phone.notice(lambda c: (c["title"], c["text"], c["since"]) == ("已停止", "麦克风：静音", 0))
+    active = phone.bridges()[-1]
+    time.sleep(0.8)
+    phone.click("退出")
+    phone.notice(lambda c: c["text"] == "所选应用将收到原声")
+    phone.click("取消")
+    phone.notice(lambda c: c["title"] == "已停止")
+    assert phone("status")["holding"] and not phone.heard(active, 0.3).any()
+    phone.click("开始")
+    phone.notice(lambda c: c["title"] == "正在变声")
+    # 关闭开关或退出后消失
+    shown = phone.folder / "notice.txt"
+
+    def closed():
+        end = time.monotonic() + 5
+        while not shown.read_text("utf-8").endswith("closed\n"):
+            assert time.monotonic() < end
+        shown.unlink()
+
+    configure(notice=False)
+    closed()
+    configure()
+    phone.click("停止")
+    phone.click("退出")
+    phone.click("恢复")
+    closed()
+    assert not phone("status")["holding"]
+
+
+def test_leaves_when_idle(server, phone):
+    """没有运行时，后台程序自行退出。"""
+    phone.env["CLOUD_RVC_IDLE"] = "2"
+    worker = phone.data / "worker.pid"
+
+    def gone(seconds):
+        pid, end = int(worker.read_text()), time.monotonic() + seconds
+        while alive(pid):
+            if time.monotonic() > end:
+                return False
+            time.sleep(0.1)
+        return True
+
+    phone.connect(server())
+    phone("set_config", config={"apps": ["com.example.chat"], "settings": {}, "notice": True})
+    page, _ = phone.watch("watch.txt")
+    assert not gone(4)  # 页面打开期间保留
+    page.kill()
+    assert gone(8)
+    assert phone("start") is None  # 再次使用时重新启动
+    phone.ready()
+    assert not gone(4)
+    phone("stop")
+    assert not gone(4) and phone("status")["holding"]  # 停止后保持静音
+    phone.click("退出")
+    phone.click("恢复")
+    assert gone(8)
+    phone.description("[未开始] 实时变声")
+
+
+def test_notice_refused(server, phone):
+    phone.login(server())
+    (phone.folder / "refuse-notice").touch()
+    phone("set_config", config={"apps": ["com.example.chat"], "settings": {}, "notice": True})
+    assert phone("start") is None
+    phone.wait(lambda s: s["notice_error"] == "通知无法显示：系统拒绝显示")
+    phone.ready()  # 不影响变声

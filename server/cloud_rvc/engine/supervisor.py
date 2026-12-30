@@ -16,6 +16,7 @@ from pathlib import Path
 import numpy as np
 
 from ..protocol import RATE
+from ..settings import RELOAD_PARAMS
 from . import ipc
 
 log = logging.getLogger(__name__)
@@ -23,15 +24,14 @@ LOAD_TIMEOUT = 300
 
 
 class Engine:
-    def __init__(self, fake: bool = False):
-        self.fake = fake
+    def __init__(self, errors: deque[tuple[float, str]], fake: bool = False):
+        self.errors, self.fake = errors, fake  # errors：最近的错误，各进程共用
         self.state = "idle"  # idle | loading | ready | failed
         self.error = ""
         self.device = ""
         self.notice = ""  # 不影响变声的提示
         self.infer_ms = 0.0
         self.restarts = 0
-        self.recent_errors: deque[tuple[float, str]] = deque(maxlen=20)
         self._load_id = 0
         self.config: dict | None = None
         self.params: dict = {}
@@ -53,14 +53,17 @@ class Engine:
                 await self._task
 
     def configure(self, model: Path | None, index: Path | None, params: dict) -> None:
-        """加载模型，model 为 None 时卸载。"""
-        self.params = dict(params)
-        self.config = model and {
+        """加载模型，已加载时只更新参数。model 为 None 时卸载。"""
+        config = model and {
             "model_path": str(model.resolve()),
             "index_path": str(index.resolve()) if index else "",
             "sample_rate": RATE,
-            **{k: params[k] for k in ("block_ms", "crossfade_ms", "extra_ms")},
+            **{k: params[k] for k in RELOAD_PARAMS},
         }
+        if config == self.config:
+            self.set_params(params)
+            return
+        self.params, self.config = dict(params), config
         self.state = "loading" if self.config else "idle"
         self.notice = ""
         self.error = ""
@@ -107,7 +110,7 @@ class Engine:
 
     def _fail(self, message: str) -> None:
         self.state, self.error = "failed", message
-        self.recent_errors.append((time.time(), message))
+        self.errors.append((time.time(), message))
         log.error("inference engine: %s", message)
         if self._pending and not self._pending[1].done():
             self._pending[1].set_result(None)
@@ -187,6 +190,8 @@ class Engine:
 
     def _exit_reason(self) -> str:
         last = self._stderr[-1] if self._stderr else ""
+        if "OutOfMemoryError" in last:
+            return "显存不足"
         return last if re.match(r"[\w.]*(Error|Exception)\b", last) else "推理进程意外退出"
 
     @staticmethod

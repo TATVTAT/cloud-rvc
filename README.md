@@ -17,9 +17,9 @@
 
 cloud-rvc 在自备的 NVIDIA 显卡服务器上运行 [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conversion-WebUI) 实时变声。客户端采集麦克风音频并发送至服务端，再接收变声后的音频。`.pth` 和 `.index` 模型通过客户端上传和切换。连接中断或推理出错时输出静音，不输出原声。
 
-在 NVIDIA L4 上，100 ms 音频的推理时间约为 16 ms；网络往返时延为 175 ms 时，总延迟约为 340 ms（不含声卡延迟）。
+音频优先使用 QUIC 传输，UDP 不可用时改用 WebSocket。在 NVIDIA L4 上使用默认设置，单次推理时间约为 22 ms；网络往返时延为 175 ms 时，总延迟约为 580 ms，使用 WebSocket 时约为 780 ms（不含声卡延迟）。
 
-当前为测试版，每台服务器同一时间仅支持一个客户端。
+多个客户端可同时使用同一台服务器，模型和参数各自独立。默认上限为 4 个客户端，显存不足 5 GB 时自动降低。当前为测试版。
 
 ## 部署服务端
 
@@ -33,7 +33,7 @@ cloud-rvc 在自备的 NVIDIA 显卡服务器上运行 [RVC](https://github.com/
 curl -fsSL https://cdn.jsdelivr.net/gh/TATVTAT/cloud-rvc@main/install.sh | sudo bash
 ```
 
-以 root 用户安装时省略 `sudo`。安装过程约下载 4 GB，中断后重新运行可继续安装。安装完成后显示登录密码，服务默认使用 TCP 端口 8443。
+以 root 用户安装时省略 `sudo`。安装过程约下载 4 GB，中断后重新运行可继续安装。安装完成后显示登录密码，服务默认使用端口 8443，TCP 为必需，UDP 用于减少丢包时的延迟。
 
 ```sh
 cloud-rvc status            # 查看状态
@@ -44,7 +44,7 @@ cloud-rvc update            # 更新
 cloud-rvc uninstall         # 卸载，保留密码和模型
 ```
 
-端口和密码在 `/etc/cloud-rvc.conf` 中配置，修改后运行 `cloud-rvc restart` 生效。模型存放于 `/var/lib/cloud-rvc/models`。
+端口、密码和人数上限在 `/etc/cloud-rvc.conf` 中配置，修改后运行 `cloud-rvc restart` 生效。模型存放于 `/var/lib/cloud-rvc/models`。
 
 ### AutoDL
 
@@ -70,7 +70,7 @@ docker compose exec cloud-rvc password
 docker compose pull && docker compose up -d
 ```
 
-端口和密码在 `docker-compose.yml` 中配置，修改后运行 `docker compose up -d` 生效。模型存放于 `models` 目录。
+端口、密码和人数上限在 `docker-compose.yml` 中配置，修改后运行 `docker compose up -d` 生效。模型存放于 `models` 目录。
 
 ## 使用客户端
 
@@ -80,7 +80,7 @@ docker compose pull && docker compose up -d
 
 ### Windows
 
-支持 64 位 Windows 10/11。从 [Releases](https://github.com/TATVTAT/cloud-rvc/releases) 下载 `cloud-rvc.exe` 并运行。程序未经数字签名，如被 SmartScreen 拦截，请选择“更多信息 → 仍要运行”。
+支持 64 位 Windows 10/11。从 [Releases](https://github.com/TATVTAT/cloud-rvc/releases) 下载 `cloud-rvc-v版本号.exe` 并运行。程序未经数字签名，如被 SmartScreen 拦截，请选择“更多信息 → 仍要运行”。
 
 登录后上传模型，选择输入和输出设备，然后点击“开始音频转换”。
 
@@ -88,9 +88,10 @@ docker compose pull && docker compose up -d
 
 KernelSU / APatch 模块，支持 Android 13 及以上版本的 arm64 设备，不依赖 Zygisk 或 LSPosed。
 
-1. 从 [Releases](https://github.com/TATVTAT/cloud-rvc/releases) 下载 `cloud-rvc-kernelsu.zip`，安装模块后重启设备。
-2. 打开模块界面并登录。需要上传的模型应存放在“下载”文件夹中。
-3. 选择需要变声的应用，点击“开始音频转换”，然后再打开通话或录音。
+1. 从 [Releases](https://github.com/TATVTAT/cloud-rvc/releases) 下载 `cloud-rvc-kernelsu-v版本号.zip`，安装模块后重启设备。
+2. 打开模块界面，登录后上传模型。管理器版本较旧、不支持选择文件时，仅可上传“下载”文件夹中的模型。
+3. 选择录音应用，点击“开始音频转换”，然后再打开通话或录音。
+4. 在设置中打开“常驻通知”后，运行期间可在通知栏开始和停止、切换模型和调节音调。
 
 停止转换后，所选应用将收到静音；点击“退出”后恢复真实麦克风。
 

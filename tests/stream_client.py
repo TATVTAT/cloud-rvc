@@ -29,10 +29,12 @@ class StreamClient:
         *,
         codec: str = "opus",
         name: str = "pc",
+        id: str = "",
+        settings: dict | None = None,
         on_state: Callable[[str, dict], None] = lambda state, info: None,
     ):
         self.server, self.on_audio, self.on_state = server, on_audio, on_state
-        self.codec, self.name = codec, name
+        self.codec, self.name, self.id, self.settings = codec, name, id, settings
         self.block_ms = 240
         self.rtt_ms: float | None = None
         self.connected = asyncio.Event()
@@ -80,7 +82,11 @@ class StreamClient:
                 max_msg_size=64 * 1024,
                 compress=0,
             ) as ws:
-                await ws.send_json({"type": "hello", "v": P.VERSION, "client": self.name, "codec": self.codec})
+                self.ws = ws
+                await ws.send_json({"type": "hello", "v": P.VERSION, "client": self.name, "id": self.id,
+                                    "codec": self.codec})
+                if self.settings:
+                    await ws.send_json({"type": "set", **self.settings})
                 encoder, decoder = Encoder(self.codec), Decoder(self.codec)
                 sender = asyncio.create_task(self._send_loop(ws, encoder))
                 pinger = asyncio.create_task(self._ping_loop(ws))
@@ -108,6 +114,8 @@ class StreamClient:
                     self.on_state(kind, info)
                 elif kind == "pong":
                     self.rtt_ms = (time.monotonic() - info["t"]) * 1000
+        if ws.close_code == P.CLOSE_FULL:
+            raise Rejected("full")
         if ws.close_code == P.CLOSE_REPLACED:
             raise Rejected("replaced")
         if ws.close_code == P.CLOSE_KEY_RESET:

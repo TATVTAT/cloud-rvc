@@ -12,10 +12,12 @@ pub struct Params {
     pub block_ms: u32,
     pub crossfade_ms: u32,
     pub extra_ms: u32,
+    pub input_denoise: bool,
+    pub output_denoise: bool,
 }
 
 impl Default for Params {
-    /// 与 RVC 默认值相同，仅采样长度改为 100 ms。
+    /// 与 RVC 官方实时界面的默认值相同。
     fn default() -> Self {
         Self {
             threshold: -60.0,
@@ -23,9 +25,11 @@ impl Default for Params {
             formant: 0.0,
             index_rate: 0.0,
             rms_mix: 0.0,
-            block_ms: 100,
+            block_ms: 250,
             crossfade_ms: 50,
             extra_ms: 2500,
+            input_denoise: false,
+            output_denoise: false,
         }
     }
 }

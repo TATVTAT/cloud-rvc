@@ -1,0 +1,16 @@
+# KernelSU 模块仓库的展示信息，版本号取自 Release 中的安装包
+schemaVersion: 1
+id: cloud_rvc
+name: cloud-rvc
+summary: RVC 实时变声麦克风，需连接 cloud-rvc 服务端
+description: README.md
+icon: docs/images/logo.png
+license: MIT
+homepage: https://github.com/TATVTAT/cloud-rvc
+support: https://github.com/TATVTAT/cloud-rvc/issues
+tags: [audio, microphone, voice-changer]
+compatibility:
+  androidMinApi: 33
+  architectures: [arm64-v8a]
+release:
+  assetPattern: "cloud-rvc-kernelsu-*.zip"

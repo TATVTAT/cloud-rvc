@@ -3,6 +3,7 @@
 import asyncio
 import time
 
+import aiohttp
 import numpy as np
 import pytest
 
@@ -103,24 +104,61 @@ def test_no_engine_means_silence(server, kwargs):
     assert len(got) >= 45 and all(m and not pcm.any() for pcm, m in got)
 
 
+async def loaded(states, block):
+    """等待以指定的采样长度加载完成。"""
+    for _ in range(200):
+        if states and states[-1].get("engine") == "ready" and states[-1]["params"]["block_ms"] == block:
+            return
+        await asyncio.sleep(0.1)
+    raise AssertionError("engine not ready")
+
+
 def test_slow_engine_does_not_build_up_delay(server):
     """推理慢于实时：允许丢弃部分音频，延迟不能一直增加。"""
     async def go():
-        delays, muted, sent = [], [], {}
-        c = StreamClient(s.login(), lambda pcm, ts, m: (muted.append(m), delays.append(time.monotonic() - t0 - ts / P.RATE)))
+        delays, muted, states = [], [], []
+        c = StreamClient(s.login(), lambda pcm, ts, m: (muted.append(m), delays.append(time.monotonic() - t0 - ts / P.RATE)),
+                         settings={"params": {"block_ms": 100}}, on_state=lambda kind, info: states.append(info))
         task = asyncio.create_task(c.run())
-        await asyncio.wait_for(c.connected.wait(), 5)
-        await asyncio.sleep(2)
+        await loaded(states, 100)
         t0 = time.monotonic()
         await pump(c, 6)
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-        return delays, muted
+        return delays, muted, [info.get("slow") for info in states]
 
     s = server(CLOUD_RVC_FAKE_DELAY_MS="150")
-    delays, muted = asyncio.run(go())
+    delays, muted, slow = asyncio.run(go())
     assert any(muted) and not all(muted)
     assert max(delays) < 1.2
+    assert slow[0] is False and slow[-1] is True
+
+
+@pytest.mark.parametrize("block", [30, 250])
+def test_timestamps(server, block):
+    """采样长度不是 20 ms 的倍数时，返回的声音也不缺不重；缺少的输入由服务器补齐。"""
+    async def go():
+        got, states = [], []
+        c = StreamClient(s.login(), lambda pcm, ts, m: got.append((ts, m)),
+                         settings={"params": {"block_ms": block}}, on_state=lambda kind, info: states.append(info))
+        task = asyncio.create_task(c.run())
+        await loaded(states, block)
+        end = await pump(c, 1)
+        end = await pump(c, 1, end + 3 * P.FRAME)
+        await pump(c, 1, end + 5 * P.RATE)  # 间隔过长，从新的位置开始
+        await asyncio.sleep(1)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        return got, end // P.FRAME
+
+    s = server(CLOUD_RVC_FAKE_DELAY_MS="3")
+    got, end = asyncio.run(go())
+    assert not any(muted for _, muted in got)
+    frames = [ts // P.FRAME for ts, _ in got]
+    first = [n for n in frames if n < end]
+    assert first == list(range(len(first))) and end - len(first) <= (block + 19) // 20
+    after = frames[len(first):]
+    assert after == list(range(end + 250, end + 250 + len(after))) and 50 - len(after) <= (block + 19) // 20
 
 
 def test_reconnects_after_server_restart(server):
@@ -153,22 +191,146 @@ def test_wrong_key_and_wrong_certificate(server):
             asyncio.run(asyncio.wait_for(c.run(), 10))
 
 
-def test_newest_client_wins(server):
+class Voice(StreamClient):
+    """记录收到的声音和状态。"""
+
+    def __init__(self, s, **more):
+        self.got, self.states = [], []
+        super().__init__(s.login(), lambda pcm, ts, muted: self.got.append((pcm, muted)),
+                         on_state=lambda kind, info: self.states.append((kind, info)), **more)
+        self.task = asyncio.create_task(self.run())
+
+    async def ready(self):
+        async def wait():
+            while not (self.states and self.states[-1][1].get("engine") == "ready"):
+                if self.task.done():
+                    self.task.result()
+                await asyncio.sleep(0.02)
+        await asyncio.wait_for(wait(), 10)
+
+    async def leave(self):
+        self.task.cancel()
+        await asyncio.gather(self.task, return_exceptions=True)
+
+
+async def server_state(s, id=""):
+    tls = aiohttp.Fingerprint(bytes.fromhex(s.fingerprint))
+    async with aiohttp.ClientSession(headers={"Authorization": f"Bearer {s.key}"}) as http:
+        async with http.get(f"https://127.0.0.1:{s.port}/v1/state", params={"id": id}, ssl=tls) as r:
+            return await r.json()
+
+
+async def cut(client, s):
+    """断网：不发送关闭消息，直接断开。"""
+    client.task.cancel()
+    client.ws._response.connection.transport.abort()
+    await asyncio.gather(client.task, return_exceptions=True)
+    await asyncio.sleep(0.2)
+
+
+def test_clients_do_not_affect_each_other(server):
     async def go():
-        a = StreamClient(s.login(), lambda *x: None)
-        ta = asyncio.create_task(a.run())
-        await asyncio.wait_for(a.connected.wait(), 5)
-        b = StreamClient(s.login(), lambda *x: None)
-        tb = asyncio.create_task(b.run())
-        await asyncio.wait_for(b.connected.wait(), 5)
-        with pytest.raises(Rejected):
-            await asyncio.wait_for(ta, 5)
-        await asyncio.sleep(0.5)
-        assert b.connected.is_set()
-        tb.cancel()
-        await asyncio.gather(tb, return_exceptions=True)
+        a = Voice(s, settings={"model": "voice.pth", "params": {"pitch": 0}})
+        await a.ready()
+        b = Voice(s, settings={"model": "other.pth", "params": {"pitch": 10, "block_ms": 200}})
+        await b.ready()
+        assert (await server_state(s))["clients"] == {"used": 2, "limit": 4, "full": False}
+        await asyncio.gather(pump(a, 3), pump(b, 3))
+        await asyncio.sleep(0.4)
+        # 模拟推理的频率由音调决定
+        for client, near, far in ((a, 1120, 1220), (b, 1220, 1120)):
+            assert not any(muted for _, muted in client.got)
+            pcm = np.concatenate([pcm for pcm, _ in client.got])[P.RATE :]
+            assert level(pcm, near) > 0.1 and level(pcm, far) < 0.01 and level(pcm, 1000) < 0.01
+        # b 更换模型时，a 不受影响
+        a.got.clear()
+        b.settings = {"model": "voice.pth"}
+        await b.ws.send_json({"type": "set", **b.settings})
+        await pump(a, 1.5)
+        await asyncio.sleep(0.3)
+        assert len(a.got) == 75 and not any(muted for _, muted in a.got)
+        assert a.states[-1][1]["params"]["pitch"] == 0 and a.states[-1][1]["params"]["block_ms"] == 250
+        await asyncio.gather(a.leave(), b.leave())
 
     s = server()
+    (s.models / "other.pth").write_bytes(b"PK-fake")
+    asyncio.run(go())
+
+
+def test_full(server):
+    async def go():
+        a, b = Voice(s, id="a"), Voice(s)
+        await asyncio.gather(a.ready(), b.ready())
+        assert (await server_state(s))["clients"] == {"used": 2, "limit": 2, "full": True}
+        assert not (await server_state(s, "a"))["clients"]["full"]  # 已有名额
+        with pytest.raises(Rejected, match="full"):
+            await Voice(s).ready()
+        assert a.connected.is_set() and b.connected.is_set()
+        await b.leave()
+        await asyncio.sleep(0.3)
+        c = Voice(s)
+        await c.ready()
+        await asyncio.gather(a.leave(), c.leave())
+
+    s = server(MAX_CLIENTS="2")
+    asyncio.run(go())
+
+
+def test_seat_is_kept_after_losing_the_connection(server):
+    async def go():
+        a = Voice(s, id="a", settings={"params": {"pitch": 3}})
+        await a.ready()
+        await cut(a, s)
+        assert (await server_state(s))["clients"]["used"] == 1
+        with pytest.raises(Rejected, match="full"):
+            await Voice(s, id="b").ready()
+        a = Voice(s, id="a")  # 接回名额，模型和参数都还在
+        await asyncio.wait_for(a.connected.wait(), 5)
+        first = a.states[0][1]
+        assert first["engine"] == "ready" and first["params"]["pitch"] == 3
+        # 旧连接还没有断开时重连，由新连接接替
+        again = Voice(s, id="a")
+        await again.ready()
+        with pytest.raises(Rejected, match="replaced"):
+            await asyncio.wait_for(a.task, 5)
+        assert again.connected.is_set() and (await server_state(s))["clients"]["used"] == 1
+        # 超时后让出
+        await cut(again, s)
+        await asyncio.sleep(2)
+        b = Voice(s, id="b")
+        await b.ready()
+        # 主动停止时立即让出
+        await b.leave()
+        await asyncio.sleep(0.2)
+        assert (await server_state(s))["clients"]["used"] == 0
+
+    s = server(MAX_CLIENTS="1", CLOUD_RVC_HOLD="1.5")
+    asyncio.run(go())
+
+
+def test_files_in_use_are_kept(server):
+    async def go():
+        a = Voice(s, id="a", settings={"model": "voice.pth", "index": "auto"})
+        await a.ready()
+        used = {f["name"]: f["used"] for f in (await server_state(s, "b"))["files"]}
+        assert used == {"other.pth": False, "voice.pth": True, "voice.index": True}
+        assert not any(f["used"] for f in (await server_state(s, "a"))["files"])
+        tls = aiohttp.Fingerprint(bytes.fromhex(s.fingerprint))
+        async with aiohttp.ClientSession(f"https://127.0.0.1:{s.port}", headers={"Authorization": f"Bearer {s.key}"}) as http:
+            for name, status in (("voice.pth", 400), ("voice.index", 400), ("other.pth", 200)):
+                async with http.delete("/v1/files", params={"name": name}, ssl=tls) as r:
+                    assert r.status == status, name
+            # 上传对应的索引不会打断正在变声的客户端
+            a.states.clear()
+            async with http.post("/v1/files", params={"name": "voice2.index"}, data=b"x", ssl=tls) as r:
+                assert r.status == 200
+        await asyncio.sleep(1.5)
+        assert a.states and all(info["engine"] == "ready" for _, info in a.states)
+        await a.leave()
+
+    s = server()
+    (s.models / "other.pth").write_bytes(b"PK-fake")
+    (s.models / "voice.index").write_bytes(b"x")
     asyncio.run(go())
 
 

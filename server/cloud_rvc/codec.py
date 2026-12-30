@@ -59,12 +59,20 @@ class Decoder:
             self._ctx = ctx
         elif codec != "pcm":
             raise ProtocolError(f"unsupported codec {codec!r}")
+        self._head: int | None = None
+
+    def conceal(self, count: int) -> list[np.ndarray]:
+        """补出丢失的几包。Opus 收到没有内容的包时，会接着前面的声音生成，几包后改为静音。"""
+        made = min(count, 5) if self._head is not None else 0
+        empty = bytes([(self._head or 0) & 0xFC])
+        return [self.decode(empty) for _ in range(made)] + [np.zeros(FRAME, np.float32)] * (count - made)
 
     def decode(self, payload: bytes) -> np.ndarray:
         if self.codec == "pcm":
             if len(payload) != FRAME * 2:
                 raise ProtocolError("PCM payload must be 20 ms")
             return np.frombuffer(payload, dtype="<i2").astype(np.float32) / 32768.0
+        self._head = payload[0]
         try:
             frames = self._ctx.decode(av.Packet(payload))
             parts = []

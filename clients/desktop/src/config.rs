@@ -75,6 +75,7 @@ mod tests {
                 key: "secret".into(),
                 pin: "00".into(),
                 ssh: None,
+                id: "id".into(),
             }),
             ..Default::default()
         };

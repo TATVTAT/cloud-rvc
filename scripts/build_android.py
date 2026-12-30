@@ -1,4 +1,4 @@
-"""构建安卓模块 dist/cloud-rvc-kernelsu.zip，所需工具见 docs/build.md。"""
+"""构建安卓模块 dist/cloud-rvc-kernelsu-v版本号.zip，所需工具见 docs/build.md。"""
 
 import os
 import re
@@ -55,9 +55,9 @@ def main():
         subprocess.run(["java", "-cp", str(d8), "com.android.tools.r8.D8", "--release", "--min-api", str(API),
                         "--lib", str(jar), "--output", str(dex), *map(str, classes.glob("**/*.class"))], check=True)
 
-        out = ROOT / "dist" / "cloud-rvc-kernelsu.zip"
+        out = ROOT / "dist" / f"cloud-rvc-kernelsu-v{version}.zip"
         out.parent.mkdir(exist_ok=True)
-        code = sum(int(n) * m for n, m in zip(version.split("."), (10000, 100, 1)))
+        code = sum(int(n) * m for n, m in zip(version.split("-")[0].split("."), (10000, 100, 1)))
         with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as z:
             for file in sorted((ANDROID / "module").rglob("*")):
                 if file.is_file():

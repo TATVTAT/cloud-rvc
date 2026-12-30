@@ -2,7 +2,7 @@
 # 安装或更新 cloud-rvc 服务端。中断后重新运行可继续安装，不影响密码和模型。
 set -euo pipefail
 
-VERSION=0.0.3
+VERSION=0.0.4
 REPO=TATVTAT/cloud-rvc
 PYTHON=cpython-3.12.16%2B20261211-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz
 PYTHON_SHA256=cd332a11067f6b347839bc5f88a350b0bc00437a1e1db7629d66e03a7d4fba56
@@ -182,6 +182,8 @@ configure() {
 PORT=8443
 # 至少 8 位，留空自动生成
 PASSWORD=
+# 同时使用的人数上限，留空自动
+MAX_CLIENTS=
 EOF
   fi
   [ -d /run/systemd/system ] || return 0

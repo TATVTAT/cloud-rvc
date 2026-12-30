@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 
 from cloud_rvc.protocol import Server as Login
-from cloud_rvc.settings import Secrets, Settings
+from cloud_rvc.settings import Choice, Secrets, Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 SSH = ROOT / "clients" / "target" / "release" / ("fake-ssh" + (".exe" if sys.platform == "win32" else ""))
@@ -26,18 +26,26 @@ def free_port() -> int:
         return s.getsockname()[1]
 
 
+# Windows 上，对方关闭 UDP 端口后 asyncio 会停止接收，需要重新开始。Linux 没有这个问题。
+ON_WINDOWS = """
+import asyncio
+from aioquic.asyncio.server import QuicServer
+from cloud_rvc.__main__ import main
+QuicServer.error_received = lambda self, exc: asyncio.get_running_loop().call_soon(self._transport._loop_reading)
+main()
+"""
+
+
 class Server:
     """使用模拟推理的真实服务进程。"""
 
-    def __init__(self, tmp: Path, model=True, params=None, **env):
+    def __init__(self, tmp: Path, model=True, **env):
         self.data, self.models = tmp / "data", tmp / "models"
         self.models.mkdir(parents=True)
         if model:
             (self.models / "voice.pth").write_bytes(b"PK-fake")
         settings = Settings(self.data)
-        settings.model = "voice.pth" if model else ""
-        settings.params.update({"block_ms": 100, **(params or {})})
-        settings.save()
+        settings.remember(Choice("voice.pth" if model else ""))
         self.fingerprint = settings.tls()[1]
         self.secrets = Secrets(self.data, env.get("PASSWORD", ""))
         self.password, self.key = self.secrets.password, self.secrets.key
@@ -48,7 +56,7 @@ class Server:
 
     def start(self):
         self.proc = subprocess.Popen(
-            [sys.executable, "-m", "cloud_rvc", "--fake", "--host", "127.0.0.1", "--port", str(self.port),
+            [sys.executable, *(["-c", ON_WINDOWS] if os.name == "nt" else ["-m", "cloud_rvc"]), "--fake", "--host", "127.0.0.1", "--port", str(self.port),
              "--data", str(self.data), "--models", str(self.models)],
             env=self.env, stdout=self.log, stderr=self.log,
         )

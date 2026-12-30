@@ -29,7 +29,7 @@ jobs:
           name: windows
           retention-days: 1
           path: |
-            dist/cloud-rvc.exe
+            dist/cloud-rvc-*.exe
             dist/THIRD-PARTY-LICENSES.txt
 
   android:
@@ -48,7 +48,7 @@ jobs:
         with:
           name: android
           retention-days: 1
-          path: dist/cloud-rvc-kernelsu.zip
+          path: dist/cloud-rvc-kernelsu-*.zip
 
   image:
     needs: windows
@@ -82,7 +82,7 @@ jobs:
         with:
           path: release
           merge-multiple: true
-      - run: gh release create "$GITHUB_REF_NAME" release/* --draft --prerelease --verify-tag --title "$GITHUB_REF_NAME" --notes ""
+      - run: gh release create "$GITHUB_REF_NAME" release/* --draft --verify-tag --title "$GITHUB_REF_NAME" --notes ""
         env:
           GH_REPO: ${{ github.repository }}
           GH_TOKEN: ${{ github.token }}
