@@ -45,7 +45,7 @@ for p in sorted(packages, key=lambda p: (p["name"], p["version"])):
 OUT = ROOT / "dist" / "THIRD-PARTY-LICENSES.txt"
 OUT.parent.mkdir(exist_ok=True)
 with OUT.open("w", encoding="utf-8", newline="\n") as out:
-    out.write("cloud-rvc itself is under the MIT license. It contains these components;\n"
+    out.write("cloud-rvc itself is under the GPL-3.0 license. It contains these components;\n"
               "their source code is available at the addresses below.\n\n" + "\n".join(lines) + "\n")
     for text, owners in texts.items():
         out.write(f"\n{'=' * 78}\n{', '.join(owners)}\n{'-' * 78}\n{text}\n")

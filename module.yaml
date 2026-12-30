@@ -5,7 +5,7 @@ name: cloud-rvc
 summary: RVC 实时变声麦克风，需连接 cloud-rvc 服务端
 description: README.md
 icon: docs/images/logo.png
-license: MIT
+license: GPL-3.0-only
 homepage: https://github.com/TATVTAT/cloud-rvc
 support: https://github.com/TATVTAT/cloud-rvc/issues
 tags: [audio, microphone, voice-changer]

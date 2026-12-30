@@ -142,4 +142,4 @@ KernelSU / APatch 模块，支持 Android 13 及以上版本的 arm64 设备，�
 
 ## 许可
 
-本项目基于 [MIT](LICENSE) 许可证发布。请勿用于冒充他人。
+本项目基于 [GPL-3.0](LICENSE) 许可证发布，0.0.4 及更早版本为 MIT。请勿用于冒充他人。
