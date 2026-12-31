@@ -4,7 +4,8 @@
 //! cloud-rvcd watch             持续输出状态
 //! cloud-rvcd daemon            守护进程，负责重启 worker
 //! cloud-rvcd worker            连接服务器并管理虚拟麦克风
-//! cloud-rvcd boot              开机时由 service.sh 运行
+//! cloud-rvcd stop              停止后台程序，没有运行时返回 1
+//! cloud-rvcd boot              开机后由 boot-completed.sh 运行
 
 mod bridge;
 mod control;
@@ -31,9 +32,10 @@ fn main() {
         ["watch"] => control::watch(),
         ["daemon"] => control::daemon(),
         ["worker"] => worker::run(),
+        ["stop"] => std::process::exit(!control::stop() as i32),
         ["boot"] => worker::boot(),
         _ => {
-            eprintln!("usage: cloud-rvcd ctl BASE64_JSON | watch | daemon | worker | boot");
+            eprintln!("usage: cloud-rvcd ctl BASE64_JSON | watch | daemon | worker | stop | boot");
             std::process::exit(2);
         }
     }

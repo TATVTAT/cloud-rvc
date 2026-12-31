@@ -452,6 +452,12 @@ impl Server {
         }
     }
 
+    /// QUIC 连接的地址。SSH 不能转发 UDP，直接连接 SSH 地址上的相同端口。
+    pub(crate) fn udp_host(&self) -> &str {
+        let host = self.ssh.as_ref().map_or(&self.host, |ssh| &ssh.host);
+        host.trim_matches(['[', ']'])
+    }
+
     /// 连接服务端口。`shared` 仅对 SSH 有效：声音和上传单独使用一条会话，互不影响。
     pub(crate) async fn reach(&self, shared: bool) -> Result<Box<dyn Duplex>, Error> {
         Ok(match &self.ssh {

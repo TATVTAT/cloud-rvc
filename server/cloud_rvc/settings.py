@@ -17,6 +17,7 @@ from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 
+from . import tr
 from .login import LETTERS
 
 DENOISERS = ("torchgate", "dpdfnet")
@@ -94,7 +95,8 @@ class Secrets:
         self._values: dict = {}
         chosen = chosen.strip()
         if chosen and len(chosen) < self.MINIMUM:
-            raise ValueError(f"PASSWORD 至少需要 {self.MINIMUM} 位")
+            raise ValueError(tr(f"PASSWORD 至少需要 {self.MINIMUM} 位",
+                                f"PASSWORD must have at least {self.MINIMUM} characters"))
         self._refresh()
         if chosen and self._values.get("password") != chosen:
             self._replace(chosen, True)

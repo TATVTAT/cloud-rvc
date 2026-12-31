@@ -8,13 +8,16 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use audio::{Audio, DeviceInfo};
-use cloud_rvc_core::{Client, Error, Login, Params, Server, Settings, Snapshot, Uploads};
+use cloud_rvc_core::{
+    tr, use_english, Client, Error, Login, Params, Server, Settings, Snapshot, Uploads,
+};
 use config::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
+use windows::Win32::Globalization::GetUserDefaultUILanguage;
 
 struct App {
     path: PathBuf,
@@ -237,6 +240,8 @@ fn show(app: &AppHandle) {
 }
 
 fn main() {
+    // 低 10 位是主语言，4 为中文
+    use_english(unsafe { GetUserDefaultUILanguage() } & 0x3ff != 4);
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _, _| show(app)))
         .invoke_handler(tauri::generate_handler![
@@ -263,8 +268,8 @@ fn main() {
                 fatal: Mutex::default(),
                 uploads: Uploads::default(),
             });
-            let open = MenuItem::with_id(app, "open", "打开", true, None::<&str>)?;
-            let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
+            let open = MenuItem::with_id(app, "open", tr("打开"), true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", tr("退出"), true, None::<&str>)?;
             TrayIconBuilder::new()
                 .icon(
                     app.default_window_icon()

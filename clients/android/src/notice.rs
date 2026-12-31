@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cloud_rvc_core::{Server, Snapshot};
+use cloud_rvc_core::{english, tr, Server, Snapshot};
 use serde_json::{json, Value};
 
 use crate::bridge::{java, lock};
@@ -22,6 +22,8 @@ const REFRESH: Duration = Duration::from_secs(3);
 const SETTLE: Duration = Duration::from_millis(800);
 const RETRY: Duration = Duration::from_secs(30);
 const PITCH: f32 = 16.0;
+/// 与 module.prop 中的说明相同。
+const ABOUT: &str = "RVC 实时变声麦克风，需连接 cloud-rvc 服务端";
 
 pub enum Event {
     /// 状态或设置有变化。
@@ -71,10 +73,11 @@ fn words(view: &View) -> (&'static str, String) {
                 let mut parts = vec![short(&view.model).to_string()];
                 parts.extend(delay(view));
                 if view.pitch != 0.0 {
-                    parts.push(format!("音调 {:+}", view.pitch));
+                    parts.push(tr(&format!("音调 {:+}", view.pitch)));
                 }
                 ("正在变声", parts.join(" · "))
             }
+            _ if english() => ("Loading model", muted()),
             _ => ("加载模型", muted()),
         },
         Some(s) if s.fatal.is_some() => (
@@ -133,18 +136,12 @@ pub fn describe(view: &View) {
     let Ok(old) = std::fs::read_to_string(&path) else {
         return;
     };
-    let state = summary(view);
+    let (state, about) = (tr(&summary(view)), tr(ABOUT));
     let new: String = old
         .lines()
-        .map(|line| match line.strip_prefix("description=") {
-            Some(text) => {
-                let text = match text.strip_prefix('[') {
-                    Some(rest) => rest.split_once("] ").map_or(text, |(_, text)| text),
-                    None => text,
-                };
-                format!("description=[{state}] {text}\n")
-            }
-            None => format!("{line}\n"),
+        .map(|line| match line.starts_with("description=") {
+            true => format!("description=[{state}] {about}\n"),
+            false => format!("{line}\n"),
         })
         .collect();
     if new != old {
@@ -362,7 +359,7 @@ impl Panel {
                 buttons.push(("done", "完成"));
             }
             Menu::Pitch => {
-                heading = format!("音调设置 {:+}", view.pitch).replace("+0", "0");
+                heading = format!("{} {:+}", tr("音调设置"), view.pitch).replace("+0", "0");
                 text = state.into();
                 buttons.extend([("lower", "−1"), ("higher", "+1"), ("done", "完成")]);
                 main = "higher";
@@ -377,9 +374,10 @@ impl Panel {
             text.clone_from(message);
         }
         let live = view.converting && state == "正在变声";
+        let buttons: Vec<_> = buttons.iter().map(|(id, name)| (id, tr(name))).collect();
         json!({
-            "title": if heading.is_empty() { title } else { &heading },
-            "text": text,
+            "title": if heading.is_empty() { tr(title) } else { heading },
+            "text": tr(&text),
             "since": if live { view.since } else { 0 },
             "brief": delay(view).filter(|_| live).unwrap_or_default(),
             "buttons": buttons,
@@ -503,7 +501,7 @@ fn place(list: &[String], name: &str, state: &str) -> String {
         None => format!("共 {} 个", list.len()),
     };
     match state {
-        "加载中" | "连接中" | "重连中" => format!("{place} · {state}"),
+        "加载中" | "连接中" | "重连中" => format!("{} · {}", tr(&place), tr(state)),
         _ => place,
     }
 }

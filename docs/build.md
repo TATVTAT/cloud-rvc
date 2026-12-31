@@ -34,7 +34,7 @@ python scripts/build_android.py
 
 ## 测试
 
-测试使用模拟推理，无需显卡。
+测试使用模拟推理，无需显卡。新增界面文字时，需在 `clients/ui/en.js` 中补充英文。
 
 ```sh
 pip install -e "./server[test]"

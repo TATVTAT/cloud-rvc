@@ -17,6 +17,7 @@ from cloud_rvc import protocol as P
 from cloud_rvc.settings import Secrets
 
 from conftest import COMMAND, ROOT, Server, Ssh, free_port
+from test_quic import Relay
 
 EXE = ROOT / "clients" / "target" / "release" / ("cloud-rvcd" + (".exe" if sys.platform == "win32" else ""))
 pytestmark = pytest.mark.skipif(not EXE.exists(), reason="daemon not built")
@@ -45,11 +46,11 @@ class Phone:
         self.data, self.folder = data, data / "phone"
         self.folder.mkdir(parents=True)
         self.prop = data / "module.prop"
-        self.prop.write_text("id=cloud_rvc\ndescription=实时变声\nversion=1\n", "utf-8", newline="\n")
+        self.prop.write_text("id=cloud_rvc\ndescription=RVC\nversion=1\n", "utf-8", newline="\n")
         # venv 的 python.exe 会再启动一个进程，这里直接用原解释器
         python = getattr(sys, "_base_executable", sys.executable)
         self.env = {**os.environ, "CLOUD_RVC_DATA": str(data), "CLOUD_RVC_DOWNLOADS": str(data),
-                    "CLOUD_RVC_MODULE": str(data), "PYTHONIOENCODING": "utf-8",
+                    "CLOUD_RVC_MODULE": str(data), "CLOUD_RVC_LANGUAGE": "zh-CN", "PYTHONIOENCODING": "utf-8",
                     "CLOUD_RVC_BRIDGE": f"{python}|{ROOT / 'tests' / 'fake_bridge.py'}"}
 
     def __call__(self, cmd, **more):
@@ -89,8 +90,9 @@ class Phone:
         return self.wait(lambda s: s["converting"] and s["snapshot"] and s["snapshot"]["engine"] == "ready"
                          and s["snapshot"]["delay_ms"])
 
-    def description(self, expected, seconds=5):
+    def description(self, state, about="RVC 实时变声麦克风，需连接 cloud-rvc 服务端", seconds=5):
         """root 管理器模块列表中显示的说明。"""
+        expected = f"[{state}] {about}"
         end = time.monotonic() + seconds
         while (lines := self.prop.read_text("utf-8").splitlines())[1] != f"description={expected}":
             assert time.monotonic() < end, lines
@@ -167,6 +169,22 @@ def test_converts_stops_and_quits(server, phone):
     for _ in range(3):  # 旧进程退出期间页面仍会查询
         assert not phone("status")["holding"]
         phone("quit")
+
+
+def test_stop(server, phone):
+    def stop():
+        return subprocess.run([str(EXE), "stop"], env=phone.env, timeout=20).returncode == 0
+
+    assert not stop() and not (phone.data / "log.txt").exists()
+    s = server()
+    phone.login(s)
+    phone("start")
+    phone.ready()
+    worker, bridges = int((phone.data / "worker.pid").read_text()), phone.bridges()
+    assert stop() and not alive(worker)
+    assert all((phone.folder / f"{pid}.quit").exists() for pid in bridges)
+    phone.description("未开始")
+    assert not stop() and (phone.data / "worker.pid").read_text() == str(worker)
 
 
 def test_tells_the_page(server, phone):
@@ -475,9 +493,10 @@ def test_ssh_service(ssh, phone):
 
 
 def test_ssh_converts(ssh, phone):
+    ssh.service.port = Relay(ssh.service.port, lambda _: True).listener.getsockname()[1]  # UDP 不通
     phone.login(ssh)
     assert phone("start") is None
-    phone.ready()
+    assert phone.ready()["snapshot"]["protocol"] == "WebSocket"
     time.sleep(1.5)
     active = phone.bridges()[-1]
     assert np.abs(phone.heard(active, 0.5)).max() > 1000
@@ -495,6 +514,28 @@ def test_ssh_converts(ssh, phone):
     phone.ready()
     time.sleep(1.5)
     assert np.abs(phone.heard(active, 0.5)).max() > 1000 and phone("status")["snapshot"]["reconnects"]
+
+
+def test_ssh_with_udp(ssh, phone):
+    """UDP 可用时直接使用 QUIC，不受 SSH 中断影响。"""
+    phone.login(ssh)
+    assert phone("start") is None
+    before = phone.ready()["snapshot"]
+    assert before["protocol"] == "QUIC"
+    active = phone.bridges()[-1]
+    ssh.disconnect()
+    time.sleep(3)
+    after = phone("status")["snapshot"]
+    assert after["connected"] and after["reconnects"] == before["reconnects"]
+    assert np.abs(phone.heard(active, 0.5)).max() > 1000
+    ssh.connect()
+    # 更改密码后经 SSH 取得新的登录信息
+    Secrets(ssh.service.data).reset()
+    ssh.service.password = Secrets(ssh.service.data).password
+    phone.wait(lambda s: not s["snapshot"]["connected"])
+    assert phone.ready()["snapshot"]["protocol"] == "QUIC"
+    time.sleep(1.5)
+    assert np.abs(phone.heard(active, 0.5)).max() > 1000
 
 
 def test_reset(server, phone):
@@ -545,22 +586,49 @@ def test_log(server, phone):
 def test_describes_itself(server, phone):
     """模块列表中的说明随状态变化。"""
     phone("status")
-    phone.description("[未连接] 实时变声")
+    phone.description("未连接")
     phone.login(server())
-    phone.description("[未开始] 实时变声")
+    phone.description("未开始")
     phone("set_config", config={"apps": ["com.example.chat"], "settings": {"model": "voice.pth"}})
     phone("start")
     phone.ready()
-    phone.description("[正在变声：voice] 实时变声")
+    phone.description("正在变声：voice")
     phone("stop")
-    phone.description("[已停止，已静音] 实时变声")
+    phone.description("已停止，已静音")
     phone("quit")
-    phone.description("[未开始] 实时变声")
+    phone.description("未开始")
     # 断电重启后不保留上次的状态
     phone.prop.write_text(phone.prop.read_text("utf-8").replace("未开始", "正在变声：voice"), "utf-8", newline="\n")
     subprocess.run([str(EXE), "boot"], env=phone.env, timeout=30, check=True)
-    phone.description("[未开始] 实时变声")
+    phone.description("未开始")
     assert not (phone.folder / "notice.txt").exists()
+
+
+def test_english(server, phone):
+    """系统语言不是中文时，通知和模块说明显示英文。"""
+    phone.env["CLOUD_RVC_LANGUAGE"] = "en-US"
+    about = "Real-time RVC voice changer for the microphone, requires a cloud-rvc server"
+    s = server()
+    phone.login(s)
+    phone.description("Not started", about)
+    phone("set_config", config={"apps": ["com.example.chat"], "settings": {"model": "voice.pth"}, "notice": True})
+    phone("start")
+    phone.ready()
+    phone.description("Converting: voice", about)
+    card = phone.notice(lambda c: c["title"] == "Converting")
+    assert [name for _, name in card["buttons"]] == ["Stop", "Model", "Pitch"]
+    phone.click("Pitch")
+    assert phone.notice(lambda c: c["title"] == "Pitch settings 0")["text"] == "Converting"
+    phone.click("+1")
+    phone.click("Done")
+    phone.notice(lambda c: c["text"].endswith(" · Pitch +1"))
+    phone.click("Model")
+    phone.notice(lambda c: c["title"] == "voice" and c["text"] == "1/1")
+    phone.click("Done")
+    s.stop()
+    phone.notice(lambda c: c["text"].startswith("Muted, "))
+    phone.click("Stop")
+    phone.description("Stopped, muted", about)
 
 
 def test_notice(server, phone):
@@ -662,7 +730,7 @@ def test_leaves_when_idle(server, phone):
     phone.click("退出")
     phone.click("恢复")
     assert gone(8)
-    phone.description("[未开始] 实时变声")
+    phone.description("未开始")
 
 
 def test_notice_refused(server, phone):

@@ -217,7 +217,8 @@ impl Ssh {
         let ssh = self.clone();
         kept(async move {
             let mut channel = ssh.shared(None).await?;
-            let command = format!("{COMMAND} {action}");
+            // 命令的输出固定为中文，显示时再转换
+            let command = format!("env LANGUAGE=zh {COMMAND} {action}");
             channel.exec(true, command).await.map_err(|_| LOST)?;
             let (mut code, mut out, mut err) = (None, Vec::new(), Vec::new());
             let mut limit = COMMAND_WAIT;

@@ -11,7 +11,21 @@ LOG=/var/log/cloud-rvc.log
 LOCK=/run/cloud-rvc.lock
 PID=/run/cloud-rvc.pid
 
+# 系统语言是中文时显示中文。服务器的语言常保持默认的英文，这时再看是否为东八区
+language=${LANGUAGE:-${LC_ALL:-${LC_MESSAGES:-${LANG:-}}}}
+case "$language" in
+  zh*) LANGUAGE=zh ;;
+  "" | C | C.* | POSIX | en_US*) [ "$(date +%z)" = +0800 ] && LANGUAGE=zh || LANGUAGE=en ;;
+  *) LANGUAGE=en ;;
+esac
+export LANGUAGE
+
+# say 中文 英文
+say() { if [ "$LANGUAGE" = zh ]; then echo "$1"; else echo "$2"; fi; }
+die() { say "错误：$1" "Error: $2" >&2; exit 1; }
+
 usage() {
+  [ "$LANGUAGE" = zh ] || { usage_en; return; }
   cat << EOF
 用法：cloud-rvc <命令>
 
@@ -29,7 +43,24 @@ usage() {
 EOF
 }
 
-die() { echo "错误：$*" >&2; exit 1; }
+usage_en() {
+  cat << EOF
+Usage: cloud-rvc <command>
+
+  start             Start
+  stop              Stop
+  restart           Restart
+  status            Show the status
+  logs [-f]         Show the log, -f to follow
+  password          Show the password
+  password --reset  Generate a new password
+  update            Update
+  uninstall         Uninstall, including the configuration, password and models
+
+Configuration file: $CONF
+EOF
+}
+
 systemd() { [ -d /run/systemd/system ]; }
 version() { basename "$(readlink "$LIB/current")" | cut -d - -f 2-; }
 
@@ -44,7 +75,7 @@ port() {
   local port
   port=$(conf PORT)
   port=${port:-8443}
-  [[ $port =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "$CONF 中的 PORT 不正确"
+  [[ $port =~ ^[0-9]{1,5}$ ]] && [ "$port" -ge 1 ] && [ "$port" -le 65535 ] || die "$CONF 中的 PORT 不正确" "Invalid PORT in $CONF"
   echo "$port"
 }
 
@@ -80,7 +111,7 @@ supervise() {
     "$COMMAND" serve &
     child=$!
     while kill -0 "$child" 2> /dev/null; do wait "$child" || true; done
-    [ -n "$stopping" ] || { echo "服务异常退出，3 秒后重启"; sleep 3; }
+    [ -n "$stopping" ] || { say "服务异常退出，3 秒后重启" "The service exited unexpectedly, restarting in 3 seconds"; sleep 3; }
   done
 }
 
@@ -98,7 +129,7 @@ start() {
   local port
   port=$(port)
   if (exec 3<> "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then
-    die "端口 $port 已被占用，请修改 $CONF 中的 PORT"
+    die "端口 $port 已被占用，请修改 $CONF 中的 PORT" "Port $port is in use, change PORT in $CONF"
   fi
   if systemd; then
     systemctl start cloud-rvc
@@ -112,7 +143,7 @@ start() {
   done
   logs -n 20
   stop
-  die "启动失败，以上是最近的日志"
+  die "启动失败，以上是最近的日志" "Failed to start, see the recent log above"
 }
 
 stop() {
@@ -129,12 +160,12 @@ stop() {
 
 status() {
   if ! running; then
-    echo "cloud-rvc $(version) 未运行"
+    say "cloud-rvc $(version) 未运行" "cloud-rvc $(version) is not running"
     return 3
   elif healthy; then
-    echo "cloud-rvc $(version) 运行中，端口 $(port)"
+    say "cloud-rvc $(version) 运行中，端口 $(port)" "cloud-rvc $(version) is running on port $(port)"
   else
-    echo "cloud-rvc $(version) 没有响应，请查看 cloud-rvc logs"
+    say "cloud-rvc $(version) 没有响应，请查看 cloud-rvc logs" "cloud-rvc $(version) is not responding, see cloud-rvc logs"
     return 1
   fi
 }
@@ -150,26 +181,28 @@ update() {
   local script latest
   script=$(curl -fsSL -m 15 https://raw.githubusercontent.com/TATVTAT/cloud-rvc/main/install.sh ||
     curl -fsSL -m 30 https://cdn.jsdelivr.net/gh/TATVTAT/cloud-rvc@main/install.sh) ||
-    die "下载失败，请检查网络"
+    die "下载失败，请检查网络" "Download failed, check the network"
   latest=$(sed -n 's/^VERSION=//p' <<< "$script")
   # 镜像的缓存可能早于已安装的版本
   if newer "$latest" "$(version)"; then
     bash -c "$script"
   else
-    echo "已是最新版本 $(version)"
+    say "已是最新版本 $(version)" "Already up to date: $(version)"
   fi
 }
 
 uninstall() {
   local answer=${1:-}
   if [ "$answer" != -y ]; then
-    echo "将删除 cloud-rvc 及其配置、密码和 $DATA/models 中的全部模型，无法恢复。"
-    read -rp "是否继续？[y/N] " answer || die "无法读取输入，请运行 cloud-rvc uninstall -y"
-    [[ $answer == [yY]* ]] || { echo "已取消"; return 1; }
+    say "将删除 cloud-rvc 及其配置、密码和 $DATA/models 中的全部模型，无法恢复。" \
+      "This deletes cloud-rvc, its configuration, the password and all models in $DATA/models. It cannot be undone."
+    read -rp "$(say "是否继续？" "Continue?") [y/N] " answer ||
+      die "无法读取输入，请运行 cloud-rvc uninstall -y" "Cannot read the input, run cloud-rvc uninstall -y"
+    [[ $answer == [yY]* ]] || { say "已取消" "Canceled"; return 1; }
   fi
   mkdir -p "$LIB"
   exec 9> "$LIB/.lock"
-  flock -n 9 || die "安装程序正在运行"
+  flock -n 9 || die "安装程序正在运行" "The installer is running"
   stop || true
   if systemd; then
     systemctl disable --quiet cloud-rvc || true
@@ -180,7 +213,7 @@ uninstall() {
   rm -rf "$LIB" "$DATA" "$CONF" "$LOG" "$LOCK" "$PID" "$COMMAND"
   userdel cloud-rvc 2> /dev/null || true
   groupdel cloud-rvc 2> /dev/null || true
-  echo "已卸载"
+  say "已卸载" "Uninstalled"
 }
 
 main() {

@@ -1,10 +1,13 @@
 use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cloud_rvc_core::{login, Client, Error, Params, Server, Settings, Snapshot, Uploads};
+use cloud_rvc_core::{
+    login, use_english, Client, Error, Params, Server, Settings, Snapshot, Uploads,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -78,11 +81,26 @@ pub struct Worker {
 
 /// 开机时运行：清除模块列表中上次的状态。
 pub fn boot() {
+    choose_language();
     let config: Config = load("config.json").unwrap_or_default();
     notice::describe(&View {
         server: config.server.is_some(),
         ..Default::default()
     });
+}
+
+/// 系统语言不是中文时，通知和模块说明显示英文。
+fn choose_language() {
+    let property = |name| {
+        let out = Command::new("/system/bin/getprop").arg(name).output();
+        out.map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    let language = std::env::var("CLOUD_RVC_LANGUAGE").unwrap_or_else(|_| {
+        // 前者在用户更改过语言后才有
+        property("persist.sys.locale") + property("ro.product.locale").as_str()
+    });
+    use_english(!language.trim_start().starts_with("zh"));
 }
 
 /// 替换麦克风失败后重试的间隔。
@@ -96,6 +114,7 @@ fn idle_limit() -> Duration {
 
 pub fn run() {
     control::log_panics();
+    choose_language();
     let _ = std::fs::write(
         data_dir().join("worker.pid"),
         std::process::id().to_string(),

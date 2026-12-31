@@ -17,7 +17,7 @@ from cloud_rvc.settings import Choice, Secrets, Settings
 
 ROOT = Path(__file__).resolve().parents[1]
 SSH = ROOT / "clients" / "target" / "release" / ("fake-ssh" + (".exe" if sys.platform == "win32" else ""))
-COMMAND = "/usr/local/bin/cloud-rvc "
+COMMAND = "env LANGUAGE=zh /usr/local/bin/cloud-rvc "
 
 
 def free_port() -> int:

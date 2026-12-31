@@ -17,7 +17,7 @@ from collections import deque
 from aiohttp import WSCloseCode, web
 from spake2 import SPAKEError
 
-from . import __version__
+from . import __version__, tr
 from . import protocol as P
 from . import quic
 from .login import confirmation, server_side
@@ -84,8 +84,11 @@ class Service:
         free, _, self.gpu = out.decode("utf-8", "replace").strip().partition(" ")
         if self.gpu:
             self.seats.fit(int(free))
-        print(f"显卡：{self.gpu}，最多 {self.seats.limit} 人同时使用" if self.gpu
-              else "显卡：未检测到，请检查 NVIDIA 驱动，使用 Docker 时还需检查 NVIDIA Container Toolkit", flush=True)
+        print(tr(f"显卡：{self.gpu}，最多 {self.seats.limit} 人同时使用",
+                 f"GPU: {self.gpu}, up to {self.seats.limit} clients") if self.gpu
+              else tr("显卡：未检测到，请检查 NVIDIA 驱动，使用 Docker 时还需检查 NVIDIA Container Toolkit",
+                      "GPU: not detected, check the NVIDIA driver, and the NVIDIA Container Toolkit when using Docker"),
+              flush=True)
 
     async def prepare(self) -> None:
         if self.gpu is None:

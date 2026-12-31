@@ -5,10 +5,10 @@ services:
     restart: unless-stopped
     ports:
       - "8443:8443"
-      - "8443:8443/udp" # 用于 QUIC，减少丢包时的延迟
+      - "8443:8443/udp" # 用于 QUIC，减少丢包时的延迟 / QUIC, lower latency on packet loss
     environment:
-      PASSWORD: "" # 至少 8 位，留空自动生成。含 $ 时写作 $$
-      MAX_CLIENTS: "" # 同时使用的人数上限，留空自动
+      PASSWORD: "" # 至少 8 位，留空自动生成，含 $ 时写作 $$ / 8+ characters, empty to generate one, write $ as $$
+      MAX_CLIENTS: "" # 同时使用的人数上限，留空自动 / maximum number of clients, empty for automatic
     volumes:
       - ./models:/models
       - data:/data

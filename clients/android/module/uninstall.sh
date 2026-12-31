@@ -1,3 +1,5 @@
+# 软重启时后台程序仍在运行
+"${0%/*}/bin/cloud-rvcd" stop
 rm -rf /data/adb/cloud_rvc /data/local/tmp/cloud-rvc-bridge.jar
 
 # 此时系统尚未启动，由一次性脚本在解锁后删除导出的日志和通知渠道

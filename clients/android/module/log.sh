@@ -1,6 +1,7 @@
 #!/system/bin/sh
 # 导出日志。不含密码和密钥，但有服务器地址、手机型号和应用名
-[ "$(id -u)" = 0 ] || { echo "需要 root"; exit 1; }
+. "${0%/*}/say.sh"
+[ "$(id -u)" = 0 ] || { say "需要 root" "Root required"; exit 1; }
 out=/sdcard/Download/cloud-rvc-log.txt
 module=/data/adb/modules/cloud_rvc
 data=/data/adb/cloud_rvc
@@ -47,4 +48,5 @@ messages() { logcat -d -b main,system,crash -v time | grep -iE 'audio|submix|clo
   part "dumpsys notification" notices
   part logcat messages
 } | sed -E 's/([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}/(MAC)/g' > "$out"
-echo "已保存：$out（$(($(wc -c < "$out") / 1024)) KB）"
+size="$(($(wc -c < "$out") / 1024)) KB"
+say "已保存：$out（$size）" "Saved: $out ($size)"

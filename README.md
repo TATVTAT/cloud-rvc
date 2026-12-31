@@ -10,6 +10,8 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/TATVTAT/cloud-rvc/ci.yml?label=CI)](https://github.com/TATVTAT/cloud-rvc/actions)
 [![License](https://img.shields.io/github/license/TATVTAT/cloud-rvc)](LICENSE)
 
+简体中文 | [English](README.en.md)
+
 [下载](https://github.com/TATVTAT/cloud-rvc/releases) · [部署服务端](#部署服务端) · [使用客户端](#使用客户端) · [文档](#文档)
 
 <img src="docs/images/windows.png" height="400" alt="Windows 客户端">
@@ -106,16 +108,24 @@ docker compose down -v --rmi all
 | 应用修改 | `cloud-rvc restart` | `docker compose up -d` |
 | 模型目录 | `/var/lib/cloud-rvc/models` | `models` |
 
-- 端口：默认 8443。使用密码登录时需放行 TCP；UDP 用于 QUIC，可减少丢包时的延迟。
+- 端口：默认 8443，放行要求见[登录方式](#登录方式)。
 - 密码（`PASSWORD`）：至少 8 位，留空时自动生成。
 - 人数上限（`MAX_CLIENTS`）：1–32，留空时为 4，显存不足 5 GB 时自动降低。
 
 ## 使用客户端
 
-客户端支持两种登录方式：
+### 登录方式
 
-- 密码登录：填写服务器地址和服务端密码，服务端口应允许外部访问。
-- SSH 登录：填写服务器的 SSH 地址、端口、用户名和密码，无需开放端口，并可在客户端启动、重启和停止服务。仅适用于通过安装脚本部署的服务端，用户应为 root 或具有免密 sudo 权限。
+| | 密码登录 | SSH 登录 |
+|---|---|---|
+| 登录信息 | 服务器地址、服务端密码 | SSH 地址、端口、用户名、密码 |
+| 必须开放的端口 | TCP 8443 | – |
+| 可选开放的端口 | UDP 8443，用于 QUIC | UDP 8443，用于 QUIC |
+| 启动、重启和停止服务 | 在服务器上操作 | 在客户端操作 |
+| 服务端部署方式 | 安装脚本、Docker | 安装脚本 |
+| 服务器用户权限 | – | root 或免密 sudo |
+
+建议开放 UDP 8443：往返时延较高或丢包时，QUIC 的延迟低于 WebSocket。
 
 ### Windows
 

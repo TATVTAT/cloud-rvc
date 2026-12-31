@@ -36,3 +36,39 @@ def test_split():
     script = f"{split}\nconsole.log(JSON.stringify({json.dumps(list(COMMANDS))}.map(split)))"
     out = subprocess.run(["node", "-e", script], capture_output=True, timeout=30, check=True).stdout
     assert dict(zip(COMMANDS, json.loads(out))) == COMMANDS
+
+
+CHINESE = re.compile("[\u4e00-\u9fff]")
+# 不直接显示，或拼接后才显示
+INTERNAL = {"静音", "错误：", "错误", "错误：启动失败", "请输入{}{}", "未找到{}", "{}不可用（{}）{}", "。请检查设备连接和麦克风权限"}
+JOINED = ["请输入密码", "请输入 SSH 密码", "未找到输入设备", "未找到输出设备", "输出设备不可用（0x1）",
+          "输入设备不可用（0x1）。请检查设备连接和麦克风权限"]
+
+
+def literals():
+    """客户端各处的中文字符串，可变部分写作 {}。"""
+    clients = ROOT / "clients"
+    for file in [clients / "ui" / "app.js", *clients.glob("*/src/*.rs"), *clients.glob("android/java/**/*.java")]:
+        source = file.read_text("utf-8").split("#[cfg(test)]")[0]
+        source = re.sub(r"^\s*(//|/?\*).*|\s//\s.*", "", source, flags=re.M)
+        source = re.sub(r'" \+ [^"\n]+ \+ "', "{}", source) if file.suffix == ".java" else source
+        for line in source.splitlines():
+            line = re.sub(r'\$\{(?:[^{}`]|`[^`]*`)*\}', "{}", line) if file.suffix == ".js" else line
+            for text in re.findall(r'"((?:[^"\\]|\\.)*)"' + (r"|`([^`]*)`" if file.suffix == ".js" else "|(\0)"), line):
+                yield file.name, re.sub(r"\{[^{}]*\}", "{}", "".join(text))
+    page = (clients / "ui" / "index.html").read_text("utf-8")
+    for text in re.findall(r'>([^<>]+)<|(?:placeholder|aria-label|data-empty)="([^"]+)"', page):
+        yield "index.html", "".join(text).strip()
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="node not installed")
+def test_everything_has_english():
+    ui = ROOT / "clients" / "ui"
+    source = (ui / "app.js").read_text("utf-8")
+    code = source[source.index("const english ="):source.index("if (english) {")].replace("navigator.language", '"en-US"')
+    texts = sorted({(file, text) for file, text in literals() if CHINESE.search(text) and text not in INTERNAL}) + [("", text) for text in JOINED]
+    assert len(texts) > 200
+    script = f"{(ui / 'en.js').read_text('utf-8')}\n{code}\nconsole.log(JSON.stringify({json.dumps([text for _, text in texts])}.map(t)))"
+    out = subprocess.run(["node", "-"], input=script.encode(), capture_output=True, timeout=30, check=True).stdout
+    missing = [(file, text) for (file, text), english in zip(texts, json.loads(out)) if CHINESE.search(english)]
+    assert missing == []

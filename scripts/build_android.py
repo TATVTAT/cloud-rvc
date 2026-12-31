@@ -68,6 +68,7 @@ def main():
             for file in sorted((ROOT / "clients" / "ui").rglob("*")):
                 if file.is_file():
                     z.write(file, "webroot/" + file.relative_to(ROOT / "clients" / "ui").as_posix())
+            z.write(ROOT / "docs" / "images" / "logo.png", "icon.png")
             z.write(dex, "bridge.jar")
             z.write(ROOT / "clients/target/aarch64-linux-android/release/cloud-rvcd", "bin/cloud-rvcd")
             z.write(ROOT / "LICENSE", "LICENSE")

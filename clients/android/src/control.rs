@@ -120,6 +120,25 @@ fn send(request: &[u8], wait: u64) -> Result<socket::Stream, String> {
     Ok(stream)
 }
 
+/// 让后台程序退出并等待结束。没有运行时返回 false，不会启动它。
+pub fn stop() -> bool {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut found = false;
+    while data_dir().exists() && Instant::now() < deadline {
+        match socket::connect() {
+            Ok(mut stream) => {
+                let _ = stream.write_all(b"{\"cmd\":\"quit\"}\n");
+            }
+            // 锁被占用说明后台程序正在重启 worker 或即将退出。
+            Err(_) if !matches!(data_lock(), Ok(None)) => break,
+            Err(_) => {}
+        }
+        found = true;
+        sleep(Duration::from_millis(100));
+    }
+    found
+}
+
 pub fn log(text: impl std::fmt::Display) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)

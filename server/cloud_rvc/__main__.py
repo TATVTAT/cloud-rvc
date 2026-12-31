@@ -8,6 +8,7 @@ from pathlib import Path
 
 from aiohttp import web
 
+from . import tr
 from .app import Service, build_app
 from .models import ModelStore
 from .seats import Seats
@@ -19,7 +20,8 @@ def client_limit(text: str) -> int | None:
     if not text:
         return None
     if not (text.isascii() and text.isdigit() and 1 <= int(text) <= 32):
-        raise ValueError("MAX_CLIENTS 应为 1 到 32 的整数，留空自动")
+        raise ValueError(tr("MAX_CLIENTS 应为 1 到 32 的整数，留空自动",
+                            "MAX_CLIENTS must be an integer from 1 to 32, or empty for automatic"))
     return int(text)
 
 
@@ -48,15 +50,19 @@ def main() -> None:
 
     if args.command == "password":
         if args.reset and secret.chosen:
-            raise SystemExit("密码已在配置文件中指定，请修改其中的 PASSWORD 后重启服务")
+            raise SystemExit(tr("密码已在配置文件中指定，请修改其中的 PASSWORD 后重启服务",
+                                "The password is set in the configuration file, change PASSWORD there and restart the service"))
         print(secret.reset() if args.reset else secret.password)
         return
 
     context, fingerprint = settings.tls()
     store = ModelStore(Path(args.models))
     service = Service(settings, secret, store, Seats(settings, store, limit, args.fake), fingerprint)
-    password = "配置文件中的 PASSWORD" if secret.chosen else secret.password
-    print(f"密码：{password}\n已启动。在客户端填写“服务器地址:端口”（默认 8443）和密码", flush=True)
+    chosen, password = secret.chosen, secret.password
+    print(tr(f"密码：{'配置文件中的 PASSWORD' if chosen else password}",
+             f"Password: {'PASSWORD in the configuration file' if chosen else password}"))
+    print(tr("已启动。在客户端填写“服务器地址:端口”（默认 8443）和密码",
+             "Started. Enter server address:port (8443 by default) and the password in the client"), flush=True)
     web.run_app(build_app(service, args.host, args.port), host=args.host, port=args.port, ssl_context=context, print=None)
 
 

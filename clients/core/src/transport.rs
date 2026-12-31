@@ -173,9 +173,9 @@ impl Receiver {
     }
 }
 
-/// 连接服务器。`udp` 表示可以使用 QUIC；经 SSH 连接时只能使用 TCP。
+/// 连接服务器。`udp` 表示可以使用 QUIC。
 pub(crate) async fn open(server: &Server, udp: bool) -> Result<(Sender, Receiver), End> {
-    if !udp || server.ssh.is_some() {
+    if !udp {
         return websocket(server).await;
     }
     let quic = async {
@@ -220,7 +220,7 @@ async fn websocket(server: &Server) -> Result<(Sender, Receiver), End> {
 
 /// 不通时返回 None，原因由 WebSocket 连接给出。
 async fn quic(server: &Server) -> Option<(Sender, Receiver)> {
-    let host = server.host.trim_matches(['[', ']']);
+    let host = server.udp_host();
     let to = tokio::net::lookup_host((host, server.port))
         .await
         .ok()?

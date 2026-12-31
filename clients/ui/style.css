@@ -121,10 +121,22 @@
 }
 
 html {
+  --label: 130px; /* 宽屏时标签列的宽度 */
+  --trace: 40px; /* 波形左侧标签的宽度 */
   height: 100%;
   overflow: clip; /* 换页动画超出屏幕时，浏览器不缩小整个界面 */
   font-size: 16px;
   color-scheme: light;
+  /* 变量由 root 管理器提供 */
+  --safe-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+  --safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
+  --safe-left: var(--safe-area-inset-left, 0px);
+  --safe-right: var(--safe-area-inset-right, 0px);
+}
+
+html[lang="en"] {
+  --label: 160px;
+  --trace: 50px;
 }
 
 html.dark {
@@ -143,6 +155,11 @@ body {
   user-select: none;
   -webkit-tap-highlight-color: transparent;
   touch-action: manipulation;
+}
+
+/* 横屏时避开摄像头和导航栏 */
+body.android {
+  padding: 0 var(--safe-right) 0 var(--safe-left);
 }
 
 ::selection {
@@ -185,7 +202,7 @@ svg {
   flex: none;
   position: relative;
   z-index: 1;
-  padding: calc(18px + env(safe-area-inset-top)) 24px 14px;
+  padding: calc(18px + var(--safe-top)) 24px 14px;
   background: radial-gradient(120% 180% at 88% -30%, var(--glow), transparent 72%) var(--band);
   color: var(--ink);
   transition: --band .4s, --glow .4s, --ink .3s;
@@ -333,9 +350,9 @@ svg {
 
 #trace canvas {
   position: absolute;
-  left: 40px;
+  left: var(--trace);
   top: 0;
-  width: calc(100% - 40px);
+  width: calc(100% - var(--trace));
   height: 100%;
 }
 
@@ -1234,8 +1251,8 @@ input[type=number]::-webkit-inner-spin-button {
 
 /* 没有底部按钮时，提示不能被系统手势条挡住 */
 body:has(> footer[hidden]) #notice {
-  height: calc(44px + env(safe-area-inset-bottom));
-  margin-top: calc(-44px - env(safe-area-inset-bottom));
+  height: calc(44px + var(--safe-bottom));
+  margin-top: calc(-44px - var(--safe-bottom));
 }
 
 /* 手机底部按钮 */
@@ -1243,7 +1260,7 @@ body > footer {
   flex: none;
   display: flex;
   gap: 10px;
-  padding: 10px 28px calc(10px + env(safe-area-inset-bottom));
+  padding: 10px 28px calc(10px + var(--safe-bottom));
   border-top: 1px solid var(--border);
   background: var(--background);
 }
@@ -1268,6 +1285,7 @@ body > footer button:focus-visible {
 body > footer #toggle {
   flex: 1;
   height: 44px;
+  padding: 0 12px;
   border-radius: 12px;
   background: linear-gradient(100deg, #2446b8, #3570d6);
   color: #fff;
@@ -1393,7 +1411,11 @@ body > footer #toggle.on {
 }
 
 .android #band {
-  padding: calc(14px + env(safe-area-inset-top)) 28px 12px;
+  margin: 0 calc(0px - var(--safe-right)) 0 calc(0px - var(--safe-left));
+  padding: calc(14px + var(--safe-top)) calc(28px + var(--safe-right)) 12px calc(28px + var(--safe-left));
+  /* 状态栏文字的颜色由管理器决定，顶部调亮后，深色和浅色文字都清晰 */
+  background: linear-gradient(var(--glow) var(--safe-top), transparent calc(var(--safe-top) * 3)),
+    radial-gradient(120% 180% at 88% -30%, var(--glow), transparent 72%) var(--band);
 }
 
 .android #state {
@@ -1412,7 +1434,7 @@ body > footer #toggle.on {
 
 /* 手机子页面的状态带 */
 .android #band.small {
-  padding: calc(6px + env(safe-area-inset-top)) 28px 6px;
+  padding: calc(6px + var(--safe-top)) calc(28px + var(--safe-right)) 6px calc(28px + var(--safe-left));
 }
 
 .small #top {
@@ -1431,6 +1453,10 @@ body > footer #toggle.on {
   font-weight: 600;
 }
 
+[lang="en"] .small #title {
+  font-size: 16px;
+}
+
 .android .small #status {
   min-height: 0;
   text-align: end;
@@ -1439,6 +1465,12 @@ body > footer #toggle.on {
 .android .small #state {
   font-size: 13px;
   line-height: 18px;
+}
+
+[lang="en"] .small #state {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 #band.small #detail {
@@ -1554,7 +1586,7 @@ body > footer #toggle.on {
 
 /* 手机子页面 */
 .android main {
-  padding-bottom: env(safe-area-inset-bottom);
+  padding-bottom: var(--safe-bottom);
 }
 
 .android #page-main {
@@ -1703,13 +1735,13 @@ body > footer #toggle.on {
     border-top: 0;
   }
   .slider {
-    grid-template-columns: 130px minmax(0, 1fr) 72px;
+    grid-template-columns: var(--label) minmax(0, 1fr) 72px;
     column-gap: 12px;
     padding: 0;
     min-height: 44px;
   }
   .android .slider {
-    grid-template-columns: 130px minmax(0, 1fr) 60px;
+    grid-template-columns: var(--label) minmax(0, 1fr) 60px;
     padding: 0;
   }
   .rail {
@@ -1718,7 +1750,7 @@ body > footer #toggle.on {
   }
   .row {
     min-height: 50px;
-    grid-template-columns: 130px minmax(0, 1fr);
+    grid-template-columns: var(--label) minmax(0, 1fr);
   }
   #connect-form {
     padding-top: 64px;
@@ -1757,7 +1789,7 @@ body > footer #toggle.on {
     min-height: 0;
   }
   body > footer {
-    padding-block: 8px;
+    padding-block: 8px calc(8px + var(--safe-bottom));
   }
   body > footer button,
   body > footer #toggle {
