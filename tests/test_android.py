@@ -171,6 +171,66 @@ def test_converts_stops_and_quits(server, phone):
         phone("quit")
 
 
+def test_app_opens_the_microphone_early(server, phone):
+    phone.login(server())
+    phone("start")
+    before = phone.ready()["snapshot"]["delay_ms"]
+    (phone.folder / "stuck").touch()
+    phone.wait(lambda s: s["snapshot"]["delay_ms"] is None)
+    phone("status")
+    time.sleep(3)
+    # 延迟不会一直增加，仍显示麦克风的音量
+    status = phone("status")
+    heard, played = np.max(status["levels"], axis=0)
+    assert status["snapshot"]["delay_ms"] is None and heard > 1000 and played == 0
+    (phone.folder / "stuck").unlink()
+    phone.ready()
+    time.sleep(1)
+    assert phone("status")["snapshot"]["delay_ms"] <= before + 100
+
+
+def test_recorder(server, phone):
+    phone.login(server())
+    config, mic = {"apps": ["com.example.chat"], "settings": {}}, phone.folder / "mic"
+    assert phone("get_config")["recorder"] == "mic"
+    phone("set_config", config={**config, "recorder": "call"})
+    phone("start")
+    phone.ready()
+    time.sleep(1)
+    assert mic.read_text() == "7" and phone("get_config")["recorder"] == "call"
+    # 自动补回音量
+    phone("status")
+    time.sleep(0.5)
+    assert np.max(phone("status")["levels"], axis=0)[0] > 90
+    # 切换到备用进程后仍然有效，变声中可以更换
+    mic.unlink()
+    kill(phone.bridges()[1])
+    phone.wait(lambda _: mic.exists() and mic.read_text() == "7")
+    phone("set_config", config={**config, "recorder": "mic"})
+    phone.wait(lambda _: mic.read_text() == "1")
+    time.sleep(1)
+    assert np.abs(phone.heard(phone.bridges()[1], 0.5)).max() > 1000
+
+
+def test_unknown_recorder(server, phone):
+    """设置中有不认识的录音方式时，其他设置和登录信息不受影响。"""
+    phone.login(server())
+    phone("set_config", config={"apps": ["com.example.chat"], "settings": {}, "recorder": "call"})
+    phone("quit")
+    time.sleep(1)
+    path = phone.data / "config.json"
+    saved = json.loads(path.read_text("utf-8"))
+    path.write_text(json.dumps({**saved, "recorder": "raw"}), "utf-8")
+    config = phone("get_config")
+    assert config["recorder"] == "mic" and config["address"] and config["apps"] == ["com.example.chat"]
+
+
+def test_effects(phone):
+    assert [e["kind"] for e in phone("effects")] == ["aec", "ns"]
+    (phone.folder / "refuse-effects").touch()
+    assert phone("effects") is None
+
+
 def test_stop(server, phone):
     def stop():
         return subprocess.run([str(EXE), "stop"], env=phone.env, timeout=20).returncode == 0

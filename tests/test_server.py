@@ -191,3 +191,11 @@ def test_password_command(server):
     code, _, error = password("--reset", env={"PASSWORD": "my own password"})
     assert code == 1 and "PASSWORD" in error
     assert password(env={"PASSWORD": "short"})[0] == 1
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="no file locks")
+def test_first_start_with_password_command(tmp_path):
+    command = [sys.executable, "-m", "cloud_rvc", "password", "--data", str(tmp_path / "data")]
+    runs = [subprocess.Popen(command, stdout=subprocess.PIPE, text=True, cwd=ROOT) for _ in range(8)]
+    answers = {run.communicate()[0].strip() for run in runs}
+    assert len(answers) == 1 and all(run.returncode == 0 for run in runs)

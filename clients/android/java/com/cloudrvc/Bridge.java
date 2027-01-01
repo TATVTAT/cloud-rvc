@@ -16,11 +16,16 @@ import android.media.AudioRecord;
 import android.media.AudioRecordingConfiguration;
 import android.media.AudioTrack;
 import android.media.MediaRecorder;
+import android.media.audiofx.AcousticEchoCanceler;
+import android.media.audiofx.AudioEffect;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.Looper;
 import android.os.Process;
 import android.view.accessibility.AccessibilityManager;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
 
 import java.io.DataInputStream;
 import java.io.FileDescriptor;
@@ -49,7 +54,8 @@ import java.util.concurrent.TimeUnit;
  *       S/E + u16 长度 + 文字  状态或错误
  *       U                     所选应用重新安装过，规则需要重建
  * 输入：F + 1920 字节         要播放的一帧
- *       A / I                 打开或关闭麦克风
+ *       A + 音源编号           打开麦克风，编号见 MediaRecorder.AudioSource
+ *       I                     关闭麦克风
  *       Q                     退出
  */
 @SuppressLint({"PrivateApi", "BlockedPrivateApi", "SoonBlockedPrivateApi", "MissingPermission", "NewApi"})
@@ -59,7 +65,9 @@ public final class Bridge {
 
     static OutputStream out;
     static Context context;
-    static volatile boolean recording, quit;
+    /** 录音使用的音源，0 为关闭。 */
+    static volatile int source;
+    static volatile boolean quit;
     static final ArrayBlockingQueue<byte[]> frames = new ArrayBlockingQueue<>(4);
 
     public static void main(String[] args) {
@@ -71,6 +79,10 @@ public final class Bridge {
                 case "apps":
                     context = context(Process.myUid());
                     listApps();
+                    System.exit(0);
+                    break;
+                case "effects":
+                    listEffects();
                     System.exit(0);
                     break;
                 case "mute":
@@ -171,15 +183,15 @@ public final class Bridge {
                             frames.offer(frame);
                         }
                         break;
-                    case 'A': recording = true; break;
-                    case 'I': recording = false; break;
+                    case 'A': source = in.readUnsignedByte(); break;
+                    case 'I': source = 0; break;
                     case 'Q': shutdown(); return;
                     default: throw new IOException("bad command");
                 }
             }
         } catch (IOException e) {
             // cloud-rvcd 已退出，继续输出静音
-            recording = false;
+            source = 0;
             System.err.println("daemon gone: " + e);
         }
     }
@@ -250,23 +262,32 @@ public final class Bridge {
         byte[] message = new byte[1 + BYTES];
         message[0] = 'M';
         while (!quit) {
-            if (!recording) {
+            int source = Bridge.source;
+            if (source == 0) {
                 pause(50);
                 continue;
             }
             AudioRecord mic = null;
+            AcousticEchoCanceler canceler = null;
             try {
                 shareMicrophone(true);
                 int size = AudioRecord.getMinBufferSize(RATE, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                mic = new AudioRecord.Builder().setContext(context).setAudioSource(MediaRecorder.AudioSource.MIC)
+                mic = new AudioRecord.Builder().setContext(context)
+                        .setAudioSource(source)
+                        .setPrivacySensitive(false)
                         .setAudioFormat(new AudioFormat.Builder().setSampleRate(RATE)
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT).setChannelMask(AudioFormat.CHANNEL_IN_MONO).build())
                         .setBufferSizeInBytes(Math.max(size, BYTES * 4)).build();
+                // 部分手机默认不启用；普通录音启用后不一定有效
+                if (source == MediaRecorder.AudioSource.VOICE_COMMUNICATION && AcousticEchoCanceler.isAvailable()) {
+                    canceler = AcousticEchoCanceler.create(mic.getAudioSessionId());
+                    if (canceler != null) canceler.setEnabled(true);
+                }
                 mic.startRecording();
                 if (mic.getRecordingState() != AudioRecord.RECORDSTATE_RECORDING) throw new IOException("麦克风无法启动");
                 boolean told = false;
                 int silenced = 0;
-                for (int n = 1; recording && !quit; n++) {
+                for (int n = 1; source == Bridge.source && !quit; n++) {
                     for (int have = 0; have < BYTES; ) {
                         int got = mic.read(message, 1 + have, BYTES - have);
                         if (got <= 0) throw new IOException("AudioRecord " + got);
@@ -286,7 +307,11 @@ public final class Bridge {
                             break;
                         }
                         if (!told && silenced == 0 && n >= 50) {
-                            send('S', "recording");
+                            StringBuilder text = new StringBuilder("recording, source " + source);
+                            if (now != null) for (AudioEffect.Descriptor effect : now.getClientEffects()) {
+                                text.append(", ").append(effect.name).append(" / ").append(effect.implementor);
+                            }
+                            send('S', text.toString());
                             told = true;
                         }
                     }
@@ -296,9 +321,10 @@ public final class Bridge {
                 send('E', "输入设备不可用（" + describe(e) + "）");
                 pause(1000);
             } finally {
+                if (canceler != null) canceler.release();
                 if (mic != null) mic.release();
             }
-            if (!recording) send('S', "idle");
+            if (Bridge.source == 0) send('S', "idle");
         }
     }
 
@@ -324,7 +350,7 @@ public final class Bridge {
 
     static void shutdown() {
         quit = true;
-        if (recording) shareMicrophone(false);
+        if (source != 0) shareMicrophone(false);
         System.exit(0); // 进程结束后系统会移除规则
     }
 
@@ -418,6 +444,27 @@ public final class Bridge {
             }
         }
         out.write(text.toString().getBytes(StandardCharsets.UTF_8));
+        out.flush();
+    }
+
+    /**
+     * 列出系统声明支持的录音处理，无法读取时不输出。
+     * 名称和实现编号由厂商决定，只能按类型识别；同一类型有多个时，系统使用第一个。
+     */
+    static void listEffects() throws Exception {
+        AudioEffect.Descriptor[] found = AudioEffect.queryEffects();
+        if (found == null) return;
+        JSONArray list = new JSONArray();
+        Object[][] kinds = {{"aec", AudioEffect.EFFECT_TYPE_AEC}, {"ns", AudioEffect.EFFECT_TYPE_NS}, {"agc", AudioEffect.EFFECT_TYPE_AGC}};
+        for (Object[] kind : kinds) {
+            for (AudioEffect.Descriptor effect : found) {
+                if (!kind[1].equals(effect.type)) continue;
+                String by = effect.implementor == null ? "" : effect.implementor.trim();
+                list.put(new JSONObject().put("kind", kind[0]).put("by", by));
+                break;
+            }
+        }
+        out.write(list.toString().getBytes(StandardCharsets.UTF_8));
         out.flush();
     }
 

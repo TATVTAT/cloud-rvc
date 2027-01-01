@@ -141,6 +141,7 @@ A KernelSU / APatch module for arm64 devices with Android 13 or later. Zygisk an
 2. Open the module page, sign in and upload a model. Older managers cannot select files, in which case only models in the Downloads folder can be uploaded.
 3. Select the recording apps, tap "Start audio conversion", then open the call or recorder.
 4. With "Ongoing notification" turned on in the settings, conversion, model and pitch can be controlled from the notification while the module is running.
+5. When using the speaker, set "Recording mode" to "Voice call" in the performance settings. The system then cancels the echo, and the result depends on the device.
 
 > [!NOTE]
 > After conversion stops, the selected apps receive silence. Tap "Quit" to restore the real microphone.

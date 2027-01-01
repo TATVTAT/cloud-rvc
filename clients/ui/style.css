@@ -132,6 +132,7 @@ html {
   --safe-bottom: var(--safe-area-inset-bottom, env(safe-area-inset-bottom, 0px));
   --safe-left: var(--safe-area-inset-left, 0px);
   --safe-right: var(--safe-area-inset-right, 0px);
+  --edge: 28px; /* 手机页面两侧的边距 */
 }
 
 html[lang="en"] {
@@ -612,7 +613,8 @@ section {
   outline-offset: -2px;
 }
 
-#models input {
+#models input,
+#recorder input {
   flex: none;
   appearance: none;
   width: 16px;
@@ -622,7 +624,8 @@ section {
   transition: border-width .12s;
 }
 
-#models input:checked {
+#models input:checked,
+#recorder input:checked {
   border: 5px solid var(--pick);
 }
 
@@ -855,6 +858,134 @@ input[type=range]:focus-visible::-webkit-slider-thumb {
   border-top: 1px solid var(--border);
 }
 
+#recording {
+  margin-top: 12px;
+  padding-top: 16px;
+  border-top: 1px solid var(--border);
+}
+
+#recorder {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-top: 12px;
+}
+
+#recorder label {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--side);
+  box-shadow: inset 0 0 0 1px var(--border);
+  cursor: pointer;
+  transition: box-shadow .2s, scale .15s;
+}
+
+#recorder label:active {
+  scale: .98;
+}
+
+#recorder label:has(:checked) {
+  box-shadow: inset 0 0 0 1.5px var(--pick), 0 6px 16px -8px color-mix(in srgb, var(--pick) 55%, transparent);
+}
+
+#recorder label:has(:focus-visible) {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* 渐变不能过渡，改变不透明度 */
+#recorder label::before,
+#recorder label::after {
+  content: "";
+  position: absolute;
+  opacity: 0;
+  transition: opacity .2s;
+}
+
+#recorder label::before {
+  inset: 0;
+  border-radius: inherit;
+  background: linear-gradient(150deg, color-mix(in srgb, var(--pick) 18%, transparent), color-mix(in srgb, var(--pick) 5%, transparent));
+}
+
+#recorder label::after {
+  top: 14px;
+  left: 14px;
+  width: 36px;
+  height: 36px;
+  border-radius: 10px;
+  background: linear-gradient(135deg, #2446b8, #3570d6);
+}
+
+#recorder label:has(:checked)::before,
+#recorder label:has(:checked)::after {
+  opacity: 1;
+}
+
+#recorder svg {
+  z-index: 1;
+  width: 36px;
+  height: 36px;
+  padding: 8px;
+  border-radius: 10px;
+  background: var(--muted);
+  color: var(--muted-foreground);
+  transition: color .2s, background-color .2s;
+}
+
+#recorder label:has(:checked) svg {
+  background: transparent;
+  color: #fff;
+}
+
+#recorder b,
+#recorder small {
+  position: relative;
+  grid-column: 1 / -1;
+}
+
+#recorder b {
+  margin-top: 12px;
+  font-weight: 600;
+}
+
+#recorder small,
+#effects small {
+  color: var(--muted-foreground);
+  font-size: 13px;
+}
+
+#effects {
+  display: grid;
+  gap: 6px;
+  margin-top: 14px;
+  scroll-margin-bottom: 22px;
+}
+
+#effects div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  font-size: 13px;
+}
+
+#effects span {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+#effects svg {
+  width: 15px;
+  height: 15px;
+  color: var(--pick);
+  stroke-width: 2.4;
+}
+
 input[type=number]::-webkit-inner-spin-button {
   display: none;
 }
@@ -999,6 +1130,7 @@ input[type=number]::-webkit-inner-spin-button {
 .field > label {
   font-weight: 600;
   font-size: 14px;
+  line-height: 18px;
 }
 
 .field input {
@@ -1260,7 +1392,7 @@ body > footer {
   flex: none;
   display: flex;
   gap: 10px;
-  padding: 10px 28px calc(10px + var(--safe-bottom));
+  padding: 10px var(--edge) calc(10px + var(--safe-bottom));
   border-top: 1px solid var(--border);
   background: var(--background);
 }
@@ -1309,11 +1441,11 @@ body > footer #toggle.on {
 /* 手机：两侧留 28px，避免拖动滑块时触发系统的返回手势 */
 .android .side,
 .android .body > section {
-  padding: 18px 28px 22px;
+  padding: 18px var(--edge) 22px;
 }
 
 .android #notice {
-  padding: 12px 28px;
+  padding: 12px var(--edge);
 }
 
 .android .slider {
@@ -1355,12 +1487,16 @@ body > footer #toggle.on {
 }
 
 .android #connect-form {
-  padding: 28px;
+  padding: var(--edge);
 }
 
 .android h1 {
   font-size: 20px;
   line-height: 28px;
+}
+
+.android .field p {
+  min-height: 24px;
 }
 
 .android .field input {
@@ -1412,7 +1548,7 @@ body > footer #toggle.on {
 
 .android #band {
   margin: 0 calc(0px - var(--safe-right)) 0 calc(0px - var(--safe-left));
-  padding: calc(14px + var(--safe-top)) calc(28px + var(--safe-right)) 12px calc(28px + var(--safe-left));
+  padding: calc(14px + var(--safe-top)) calc(var(--edge) + var(--safe-right)) 12px calc(var(--edge) + var(--safe-left));
   /* 状态栏文字的颜色由管理器决定，顶部调亮后，深色和浅色文字都清晰 */
   background: linear-gradient(var(--glow) var(--safe-top), transparent calc(var(--safe-top) * 3)),
     radial-gradient(120% 180% at 88% -30%, var(--glow), transparent 72%) var(--band);
@@ -1434,7 +1570,7 @@ body > footer #toggle.on {
 
 /* 手机子页面的状态带 */
 .android #band.small {
-  padding: calc(6px + var(--safe-top)) calc(28px + var(--safe-right)) 6px calc(28px + var(--safe-left));
+  padding: calc(6px + var(--safe-top)) calc(var(--edge) + var(--safe-right)) 6px calc(var(--edge) + var(--safe-left));
 }
 
 .small #top {
@@ -1455,6 +1591,15 @@ body > footer #toggle.on {
 
 [lang="en"] .small #title {
   font-size: 16px;
+}
+
+@media (max-width: 375px) {
+  [lang="en"] .small #title {
+    font-size: 15px;
+  }
+  [lang="en"] .small #state {
+    font-size: 12px;
+  }
 }
 
 .android .small #status {
@@ -1493,7 +1638,7 @@ body > footer #toggle.on {
   gap: 16px;
   width: 100%;
   min-height: 74px;
-  padding: 10px 24px 10px 28px;
+  padding: 10px 24px 10px var(--edge);
   font-size: 16px;
   line-height: 24px;
   font-weight: 600;
@@ -1504,7 +1649,7 @@ body > footer #toggle.on {
 #entries button + button::before {
   content: "";
   position: absolute;
-  inset: 0 28px auto 66px; /* 与文字对齐 */
+  inset: 0 var(--edge) auto calc(var(--edge) + 38px); /* 与文字对齐 */
   border-top: 1px solid var(--border);
 }
 
@@ -1601,7 +1746,7 @@ body > footer #toggle.on {
 
 #page-general section,
 #page-performance section {
-  padding: 14px 28px 22px;
+  padding: 14px var(--edge) 22px;
 }
 
 .android #page-general .slider,
@@ -1627,7 +1772,7 @@ body > footer #toggle.on {
 #page-voices #busy-hint,
 #page-voices #progress {
   flex: none;
-  margin-inline: 28px;
+  margin-inline: var(--edge);
 }
 
 #page-voices #models-view,
@@ -1644,13 +1789,13 @@ body > footer #toggle.on {
 }
 
 #page-voices #files {
-  padding: 0 28px 12px;
+  padding: 0 var(--edge) 12px;
 }
 
 #page-voices #index-row {
   flex: none;
   margin: 0;
-  padding: 10px 28px;
+  padding: 10px var(--edge);
   border-top: 1px solid var(--border);
   background: var(--side);
 }
@@ -1667,7 +1812,7 @@ body > footer #toggle.on {
 
 #find {
   flex: none;
-  padding: 16px 28px 8px;
+  padding: 16px var(--edge) 8px;
 }
 
 #find #search {
@@ -1683,7 +1828,7 @@ body > footer #toggle.on {
 
 #page-apps .pick {
   flex: 1;
-  padding: 0 28px;
+  padding: 0 var(--edge);
   border-top: 1px solid var(--border);
 }
 
@@ -1695,7 +1840,7 @@ body > footer #toggle.on {
 
 #page-apps > .hint {
   flex: none;
-  padding: 12px 28px;
+  padding: 12px var(--edge);
   border-top: 1px solid var(--border);
 }
 
@@ -1779,21 +1924,139 @@ body > footer #toggle.on {
 
 /* 窗口较矮时隐藏声音轨迹 */
 @media (max-height: 500px) {
-  #trace {
+  body:not(.android) #trace {
     display: none;
   }
   #band {
     padding-block: 10px;
   }
+}
+
+/* 手机小窗：先压缩状态带和入口，仍放不下才隐藏声音轨迹 */
+@media (max-height: 700px) {
+  .android #trace {
+    height: 56px;
+  }
+  #entries button {
+    min-height: 60px;
+  }
+}
+
+@media (max-height: 600px) {
+  .android #band:not(.small) {
+    padding-block: calc(10px + var(--safe-top)) 8px;
+  }
   .android #status {
     min-height: 0;
   }
+  .android #band:not(.small) #state {
+    font-size: 18px;
+    line-height: 24px;
+  }
+  .android #band:not(.small) #detail {
+    margin-top: 0;
+    font-size: 12px;
+  }
+  .android #trace {
+    height: 44px;
+    margin-top: 4px;
+  }
+  .android #numbers {
+    margin-top: 4px;
+  }
+  .android #numbers dt {
+    font-size: 11px;
+    line-height: 14px;
+  }
+  .android #numbers dd {
+    font-size: 13px;
+    line-height: 18px;
+  }
+  #entries {
+    padding: 2px 0;
+  }
+  #entries button {
+    min-height: 48px;
+    padding-block: 4px;
+    font-size: 15px;
+    line-height: 20px;
+  }
+  #entries small {
+    font-size: 12px;
+    line-height: 16px;
+  }
   body > footer {
-    padding-block: 8px calc(8px + var(--safe-bottom));
+    padding-block: 6px calc(6px + var(--safe-bottom));
   }
   body > footer button,
   body > footer #toggle {
-    height: 44px;
+    height: 40px;
+  }
+}
+
+@media (max-width: 330px), (max-height: 600px) {
+  #entries span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+@media (max-height: 380px) {
+  .android #trace {
+    display: none;
+  }
+}
+
+/* 横向的小窗，入口排成两列 */
+@media (max-height: 600px) and (min-width: 480px) {
+  #entries:not([hidden]) {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+  }
+  #entries button:nth-child(2)::before {
+    display: none;
+  }
+}
+
+@media (max-width: 330px) {
+  :root {
+    --edge: 16px;
+  }
+  .android #numbers {
+    gap: 4px 6px;
+  }
+  .android #numbers dt {
+    font-size: 11px;
+  }
+  .android #numbers dd {
+    font-size: 13px;
+  }
+  .android #state {
+    white-space: nowrap;
+  }
+  #entries button {
+    gap: 12px;
+  }
+  #entries button + button::before {
+    inset-inline-start: calc(var(--edge) + 34px);
+  }
+  #e-icons {
+    display: none;
+  }
+  body > footer button,
+  body > footer #toggle {
+    min-width: 0;
+    padding: 0 6px;
+    font-size: 14px;
+  }
+  #quit {
+    flex-basis: 60px;
+  }
+  [lang="en"] body > footer #toggle {
+    font-size: 13px;
+    line-height: 16px;
+    white-space: normal;
   }
 }
 

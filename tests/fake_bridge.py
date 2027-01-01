@@ -1,5 +1,6 @@
 """模拟 Bridge.java：用测试音代替麦克风，把应用收到的声音写入文件。"""
 
+import json
 import math
 import os
 import struct
@@ -12,6 +13,8 @@ folder = Path(os.environ["CLOUD_RVC_DATA"]) / "phone"
 folder.mkdir(exist_ok=True)
 out, lock = sys.stdout.buffer, threading.Lock()
 recording, answers, wake = threading.Event(), [], threading.Condition()
+loudness = 9000
+effects = [{"kind": "aec", "by": "Example"}, {"kind": "ns", "by": "Example"}]
 
 
 def send(data):
@@ -29,6 +32,7 @@ def text(kind, message):
 
 
 def commands():
+    global loudness
     while True:
         kind = sys.stdin.buffer.read(1)
         if kind == b"F":
@@ -37,6 +41,9 @@ def commands():
                 answers.append(frame)
                 wake.notify()
         elif kind == b"A":
+            source = sys.stdin.buffer.read(1)[0]
+            loudness = 9000 if source == 1 else 30  # 其他音源的音量较低
+            (folder / "mic").write_text(str(source))
             recording.set()
         elif kind == b"I":
             recording.clear()
@@ -81,6 +88,9 @@ def main():
     if sys.argv[1] == "apps":
         print("com.example.chat\t聊天\t0")
         return
+    if sys.argv[1] == "effects":
+        print("" if (folder / "refuse-effects").exists() else json.dumps(effects))
+        return
     if sys.argv[1] == "mute":
         (folder / "mute").write_text(sys.argv[2])
         return
@@ -97,13 +107,15 @@ def main():
     with open(folder / f"{os.getpid()}.pcm", "ab", buffering=0) as heard:
         while True:
             if recording.is_set():
-                send(b"M" + struct.pack("<960h", *(int(9000 * math.sin((n * 960 + i) * 0.05)) for i in range(960))))
-            with wake:
-                answers.clear()
-            send(b"P")
-            with wake:
-                wake.wait_for(lambda: answers, 0.06)
-                heard.write(answers[0] if answers else bytes(1920))
+                send(b"M" + struct.pack("<960h", *(int(loudness * math.sin((n * 960 + i) * 0.05)) for i in range(960))))
+            # 应用打开虚拟麦克风但没有开始录音时，系统不再取走声音
+            if not (folder / "stuck").exists():
+                with wake:
+                    answers.clear()
+                send(b"P")
+                with wake:
+                    wake.wait_for(lambda: answers, 0.06)
+                    heard.write(answers[0] if answers else bytes(1920))
             n += 1
             time.sleep(max(0, start + n * 0.02 - time.monotonic()))
 

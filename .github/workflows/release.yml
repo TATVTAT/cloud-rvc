@@ -48,7 +48,9 @@ jobs:
         with:
           name: android
           retention-days: 1
-          path: dist/cloud-rvc-kernelsu-*.zip
+          path: |
+            dist/cloud-rvc-kernelsu-*.zip
+            dist/update.json
 
   image:
     needs: windows

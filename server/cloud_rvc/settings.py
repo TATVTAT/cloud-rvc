@@ -9,6 +9,7 @@ import json
 import os
 import secrets
 import ssl
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
@@ -19,6 +20,11 @@ from cryptography.x509.oid import NameOID
 
 from . import tr
 from .login import LETTERS
+
+try:
+    import fcntl
+except ImportError:  # Windows，仅用于开发
+    fcntl = None
 
 DENOISERS = ("torchgate", "dpdfnet")
 
@@ -64,6 +70,22 @@ def validate_params(values: dict) -> dict:
             value = round(value / 10) * 10  # RVC 以 10 ms 为单位
         out[name] = value
     return out
+
+
+@contextmanager
+def exclusive(folder: Path):
+    """首次启动时 password 命令可能同时运行，轮流读写目录中的文件。"""
+    folder.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        yield
+        return
+    handle = os.open(folder, os.O_RDONLY)
+    try:
+        with suppress(OSError):  # 部分网络文件系统不支持
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(handle)
 
 
 def _write_private(path: Path, data: bytes) -> None:

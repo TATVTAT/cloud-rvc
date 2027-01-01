@@ -4,4 +4,5 @@ version=@VERSION@
 versionCode=@CODE@
 author=TATVTAT
 webuiIcon=icon.png
+updateJson=https://github.com/TATVTAT/cloud-rvc/releases/latest/download/update.json
 description=RVC 实时变声麦克风，需连接 cloud-rvc 服务端

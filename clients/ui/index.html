@@ -22,6 +22,9 @@
 <symbol id="i-voice" viewBox="0 0 24 24"><path d="m11 7.601-5.994 8.19a1 1 0 0 0 .1 1.298l.817.818a1 1 0 0 0 1.314.087L15.09 12"/><path d="M16.5 21.174C15.5 20.5 14.372 20 13 20c-2.058 0-3.928 2.356-6 2-2.072-.356-2.775-3.369-1.5-4.5"/><circle cx="16" cy="7" r="5"/></symbol>
 <symbol id="i-apps" viewBox="0 0 24 24"><rect width="7" height="7" x="3" y="3" rx="1"/><rect width="7" height="7" x="14" y="3" rx="1"/><rect width="7" height="7" x="14" y="14" rx="1"/><rect width="7" height="7" x="3" y="14" rx="1"/></symbol>
 <symbol id="i-general" viewBox="0 0 24 24"><path d="M10 5H3M12 19H3M14 3v4M16 17v4M21 12h-9M21 19h-5M21 5h-7M8 10v4M8 12H3"/></symbol>
+<symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+<symbol id="i-headphones" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+<symbol id="i-speaker" viewBox="0 0 24 24"><path d="M11 4.702a.705.705 0 0 0-1.203-.498L6.413 7.587A1.4 1.4 0 0 1 5.416 8H3a1 1 0 0 0-1 1v6a1 1 0 0 0 1 1h2.416a1.4 1.4 0 0 1 .997.413l3.383 3.384A.705.705 0 0 0 11 19.298zM16 9a5 5 0 0 1 0 6M19.364 18.364a9 9 0 0 0 0-12.728"/></symbol>
 <symbol id="i-performance" viewBox="0 0 24 24"><path d="m12 14 4-4M3.34 19a10 10 0 1 1 17.32 0"/></symbol>
 </svg>
 
@@ -156,6 +159,14 @@
       <div id="denoise">
         <div class="row"><span id="input_denoise-label">输入降噪</span><div id="input_denoise"></div></div>
         <div class="row"><span id="output_denoise-label">输出降噪</span><div id="output_denoise"></div></div>
+      </div>
+      <div id="recording" data-only="android">
+        <h3 id="recorder-label">录音方式</h3>
+        <div id="recorder" role="radiogroup" aria-labelledby="recorder-label">
+          <label><svg aria-hidden="true"><use href="#i-headphones"/></svg><input type="radio" name="recorder" value="mic"><b>普通录音</b><small>戴耳机</small></label>
+          <label><svg aria-hidden="true"><use href="#i-speaker"/></svg><input type="radio" name="recorder" value="call"><b>通话录音</b><small>外放</small></label>
+        </div>
+        <div id="effects" hidden></div>
       </div>
     </section>
     <section>

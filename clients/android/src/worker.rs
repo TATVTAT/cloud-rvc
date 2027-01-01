@@ -11,7 +11,7 @@ use cloud_rvc_core::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
-use crate::bridge::{java, lock, Bridge, Source};
+use crate::bridge::{java, lock, Bridge, Recorder, Source};
 use crate::notice::{self, Event, View};
 use crate::{control, data_dir, page};
 
@@ -22,6 +22,7 @@ struct Config {
     server: Option<Server>,
     apps: Vec<String>,
     settings: Settings,
+    recorder: Recorder,
     /// 运行时显示常驻通知。
     notice: bool,
     /// 不记录日志。
@@ -35,6 +36,7 @@ struct Config {
 struct Choices {
     apps: Vec<String>,
     settings: Settings,
+    recorder: Option<Recorder>,
     notice: Option<bool>,
     silent: Option<bool>,
 }
@@ -252,7 +254,7 @@ pub fn with_server<T>(
     result
 }
 
-/// 需要访问网络的请求，不能占用 worker 的锁。
+/// 耗时的请求，不能占用 worker 的锁。
 fn online(
     worker: &Mutex<Worker>,
     uploads: &Uploads,
@@ -285,6 +287,7 @@ fn online(
             Ok(json!(url))
         }),
         "downloads" => Ok(json!(downloads())),
+        "effects" => Ok(effects()),
         "upload" => with_server(worker, |s| Ok(s.clone())).and_then(|server| {
             let wanted = request["files"].as_array().cloned().unwrap_or_default();
             // 只能上传列表中的文件。
@@ -305,6 +308,17 @@ fn online(
         }
         _ => return None,
     })
+}
+
+/// 系统声明支持的录音处理，无法识别时为 null。
+fn effects() -> Value {
+    let found = java(0, &["effects"])
+        .output()
+        .ok()
+        .and_then(|out| serde_json::from_slice(&out.stdout).ok())
+        .unwrap_or_default();
+    control::log(format!("recording effects: {found}"));
+    found
 }
 
 fn downloads_dir() -> PathBuf {
@@ -368,6 +382,7 @@ impl Worker {
                 "apps": self.config.apps,
                 "settings": self.config.settings,
                 "defaults": Params::default(),
+                "recorder": self.config.recorder,
                 "notice": self.config.notice,
                 "silent": self.config.silent,
                 "cleared": self.config.cleared,
@@ -380,6 +395,7 @@ impl Worker {
                     server: self.config.server.clone(),
                     apps: choices.apps,
                     settings: choices.settings,
+                    recorder: choices.recorder.unwrap_or(self.config.recorder),
                     notice: choices.notice.unwrap_or(self.config.notice),
                     silent: choices.silent.unwrap_or(self.config.silent),
                     cleared: self.config.cleared,
@@ -512,8 +528,11 @@ impl Worker {
                 client.set(self.config.settings.clone());
             }
         }
-        if self.pair.is_none() {
+        let Some(pair) = &self.pair else {
             return Ok(());
+        };
+        if old.recorder != self.config.recorder {
+            pair.active.listen(self.recorder());
         }
         if self.config.apps.is_empty() {
             self.release();
@@ -523,6 +542,11 @@ impl Worker {
             self.missed = None;
         }
         Ok(())
+    }
+
+    /// 变声时使用的录音方式，未变声时为 None。
+    fn recorder(&self) -> Option<Recorder> {
+        self.converting.then_some(self.config.recorder)
     }
 
     pub fn start(&mut self) -> Result<(), String> {
@@ -546,7 +570,7 @@ impl Worker {
         self.since = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |time| time.as_millis() as u64);
-        self.pair.as_ref().unwrap().active.listen(true);
+        self.pair.as_ref().unwrap().active.listen(self.recorder());
         self.remember();
         Ok(())
     }
@@ -555,7 +579,7 @@ impl Worker {
         self.converting = false;
         self.fatal = None;
         if let Some(pair) = &self.pair {
-            pair.active.listen(false);
+            pair.active.listen(None);
         }
         *lock(&self.source) = None;
         self.remember();
@@ -604,7 +628,7 @@ impl Worker {
         let standby = Bridge::spawn(&apps, &self.source)
             .map_err(|e| control::log(format!("standby: {e}")))
             .ok();
-        active.listen(self.converting);
+        active.listen(self.recorder());
         if let Some(old) = self.pair.replace(Pair {
             apps,
             active,
@@ -657,17 +681,18 @@ impl Worker {
             self.stop();
             self.fatal = ended;
         }
+        let recorder = self.recorder();
         let Some(pair) = &mut self.pair else { return };
         if !pair.active.alive() {
             control::log("active bridge died");
             match pair.standby.take().and_then(|mut b| b.alive().then_some(b)) {
                 Some(standby) => {
                     pair.active = standby;
-                    pair.active.listen(self.converting);
+                    pair.active.listen(recorder);
                 }
                 None => match Bridge::spawn(&pair.apps, &self.source) {
                     Ok(fresh) => {
-                        fresh.listen(self.converting);
+                        fresh.listen(recorder);
                         pair.active = fresh;
                         self.recovered();
                     }

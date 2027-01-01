@@ -46,4 +46,6 @@ cd ../server && python -m pytest
 
 修改 `install.sh`、`server/pyproject.toml`、`server/cloud_rvc/__init__.py` 和 `clients/Cargo.toml` 中的版本号，同时推送 `main` 和对应标签（如 `v0.0.1`）。GitHub Actions 会构建镜像和客户端，并创建 Release 草稿。
 
+管理器通过 Release 中的 `update.json` 检查模块更新。发布草稿前，填写版本说明，并将更新内容上传为 `changelog.md`，供管理器显示。
+
 `module.yaml` 是 KernelSU 模块仓库使用的展示信息。模块仓库只收录不可修改的正式版，发布前需在仓库设置中开启 Release immutability。

@@ -385,6 +385,40 @@ function denoisers() { for (const name of ["input_denoise", "output_denoise"]) {
   $(`${name}-button`).disabled = !has(name); // 更早的服务端没有降噪
 } }
 
+const EFFECTS = { aec: "回声消除", ns: "降噪", agc: "自动增益" };
+/** 系统声明支持的录音处理：读取完成前为 undefined，无法识别时为 null。 */
+let effects;
+/** 录音方式，立即生效。 */
+function recorders() {
+  const { recorder } = config;
+  document.querySelector(`#recorder [value=${recorder}]`).checked = true;
+  if (!changed("effects", [recorder, effects])) return;
+  const list = $("effects"), hint = (text) => list.replaceChildren(make("p", t(text), { className: "hint" }));
+  const appear = list.hidden;
+  list.hidden = recorder !== "call" || effects === undefined;
+  if (list.hidden) return;
+  if (!effects) hint("未识别到系统处理");
+  else if (!effects.some((e) => e.kind === "aec")) hint("系统未提供回声消除");
+  else {
+    // 提供者的名称由厂商填写，原样显示
+    list.replaceChildren(...[...new Set(effects.map((e) => e.by))].map((by) => {
+      const group = make("div");
+      for (const effect of effects.filter((e) => e.by === by)) {
+        const item = make("span");
+        item.append(icon("check"), t(EFFECTS[effect.kind]));
+        group.append(item);
+      }
+      group.append(make("small", by));
+      return group;
+    }));
+  }
+  if (appear) fadeIn(list, 0, -6);
+}
+async function loadEffects() {
+  effects = await invoke("effects").catch(() => null);
+  recorders();
+}
+
 // ---- 状态 ----
 
 function say(kind, text, detail = "") {
@@ -433,7 +467,7 @@ function render() {
     }
     if (s.engine === "failed") return say("bad", "变声异常，已静音", s.engine_error);
     if (s.engine === "idle") return say("wait", "请选择 .pth文件", "已静音");
-    if (s.engine !== "ready") return say("wait", english ? "Loading model" : "加载模型", "已静音"); // 与页面标题的英文不同
+    if (s.engine !== "ready") return say("wait", "正在加载模型", "已静音");
     return say("good", "正在变声", s.notice || (s.slow ? "推理较慢，请增大采样长度" : small() ? delay : s.model.replace(/\.pth$/, "")));
   }
   if (s?.fatal) return say("bad", now.holding ? "已停止，已静音" : "已停止", s.fatal);
@@ -444,6 +478,12 @@ function render() {
   if (server?.gpu === "") return say("bad", "显卡不可用", "未检测到 NVIDIA 显卡");
   if (now.holding) return say("wait", "已停止", muted);
   say("", "未开始", open);
+}
+
+/** 按设置显示各开关。 */
+function switches() {
+  $("pinned").checked = config.notice;
+  $("logging").checked = !config.silent;
 }
 
 /** 常驻通知的开关。 */
@@ -462,6 +502,7 @@ function entries() {
   for (const [name, title] of [["input_denoise", "输入降噪"], ["output_denoise", "输出降噪"]]) {
     if (params[name]) set.performance.push(`${t(title)} ${DENOISERS[denoiser(name)]}`);
   }
+  if (config.recorder === "call") set.performance.push(t("通话录音"));
   const empty = server && !server.files.some((f) => f.name.toLowerCase().endsWith(".pth"));
   fillEntry("voices", upload?.active ? t(`上传中 ${upload.percent ?? 0}%`) : empty ? t("暂无模型") : model || t("未选择"), !model);
   fillEntry("apps", appNames() || t("未选择"), !config.apps.length);
@@ -506,10 +547,11 @@ async function poll() {
     try {
       if (document.hidden) await new Promise((done) => document.addEventListener("visibilitychange", done, { once: true }));
       else if (!telling) hear(await invoke("status"));
-      else await shell(`${MODULE}/bin/cloud-rvcd watch`, (line) => { // 一分钟后结束，再重新发起
+      // 一分钟后结束。提前发起新的，旧的随即结束，中间不断开
+      else await Promise.race([pause(50_000), shell(`${MODULE}/bin/cloud-rvcd watch`, (line) => {
         const { status, server: answer } = JSON.parse(line);
         if (status) hear(status); else if (page !== "connect" && !uploading) act(async () => took(answer))();
-      });
+      })]);
     } catch (error) { hear({ silent: words(error) }); }
     await pause(telling && performance.now() - began > 1000 ? 0 : POLL);
   }
@@ -518,38 +560,48 @@ async function poll() {
 // ---- 声音轨迹：上方为输入，下方为输出 ----
 
 const canvas = document.querySelector("canvas"), levels = [], EVERY = 50, STEP = 4;
-// quiet：静音的采样数。ink：文字颜色，变色期间为空
-let sampled = 0, quiet = Infinity, filling = true, frame = 0, ink = "", inkUntil = 0;
-// 成批到达，逐个显示
-const waiting = [], BATCH = POLL / EVERY + (windows ? 1 : 4);
+// quiet：静音的采样数。phase：下一个采样移入的比例。ink：文字颜色，变色期间为空
+let quiet = Infinity, filling = true, frame = 0, shifted = 0, phase = 0, ink = "", inkUntil = 0;
+// 成批到达，逐个显示。lead：预留的数量，不够用过一次后增加
+const waiting = [];
+let lead = POLL / EVERY + (windows ? 1 : 4);
 const height = (peak) => (peak < 33 ? 0 : Math.max(0, 1 + Math.log10(peak / 32768) / 3)); // -60 至 0 dB
 function heard(batch) {
   waiting.push(...batch.map((pair) => pair.map(height)));
-  if (waiting.length > BATCH * 3) waiting.splice(0, waiting.length - BATCH);
+  const shown = canvas.clientWidth > 0;
+  if (!shown || waiting.length > lead * 4) keep(waiting.splice(0, waiting.length - lead));
+  if (frame || !shown) return;
+  // 画面静止时只留最近的静音，有声音再开始滚动
+  if (!waiting.some((pair) => pair[0] || pair[1])) return void waiting.splice(0, waiting.length - lead);
+  [quiet, filling] = [0, true];
+  draw();
 }
-setInterval(() => {
-  if (!running) {
-    waiting.length = 0;
-    if (quiet > 600) return;
-  } else {
-    if (!waiting.length) filling = true;
-    if (waiting.length >= BATCH) filling = false;
-    if (filling) return;
+function keep(pairs) {
+  levels.push(...pairs);
+  levels.splice(0, levels.length - 600);
+  for (const pair of pairs) quiet = pair[0] || pair[1] ? 0 : quiet + 1;
+}
+/** 向左移动。声卡与屏幕的时钟略有偏差，按积压的数量微调速度，避免滚动中途停顿。 */
+function advance() {
+  const at = performance.now(), passed = at - shifted < 200 ? at - shifted : 0; // 重新开始滚动时从当前位置继续
+  shifted = at;
+  if (!running) waiting.length = 0;
+  else if (filling && waiting.length < lead) return;
+  filling = false;
+  const speed = running ? Math.max(0.8, Math.min(1.5, 1 + (waiting.length - lead) * 0.03)) : 1;
+  for (phase += passed / EVERY * speed; phase >= 1; phase--) {
+    const pair = waiting.shift() ?? (running ? null : [0, 0]);
+    if (!pair) { [phase, filling, lead] = [1, true, Math.min(lead + 4, 20)]; return; }
+    keep([pair]);
   }
-  const pair = waiting.shift() ?? [0, 0];
-  levels.push(pair);
-  if (levels.length > 600) levels.shift();
-  sampled = performance.now();
-  quiet = pair[0] || pair[1] ? 0 : quiet + 1;
-  if (!quiet) draw();
-}, EVERY);
+}
 function draw() { frame ||= requestAnimationFrame(drawTrace); }
 function recolour() { ink = ""; inkUntil = performance.now() + 600; draw(); }
 function drawTrace() {
   frame = 0;
+  advance();
   if ($("trace").hidden) return; // 换页时由 recolour 重新开始
-  // 两个采样之间平滑移动
-  const glide = calm.matches ? 0 : Math.min(1, (performance.now() - sampled) / EVERY) * STEP;
+  const glide = calm.matches ? 0 : Math.min(1, phase) * STEP;
   const width = canvas.clientWidth, height = canvas.clientHeight, scale = devicePixelRatio || 1;
   if (!width) return;
   if (!ink || quiet * STEP < width + 2 * STEP) draw();
@@ -935,6 +987,7 @@ function serviceState() {
 }
 $("defaults").onclick = () => ask("恢复默认设置？", "常规设置和性能设置将恢复为默认值", "恢复", async () => {
   Object.assign(config.settings.params, config.defaults);
+  if (!windows) config.recorder = "mic";
   for (const fn of refill) fn();
   await saveNow();
   toast("已恢复默认设置");
@@ -1111,7 +1164,13 @@ if (!windows) {
     if (name === "voices") $("models").querySelector(":checked")?.scrollIntoView({ block: "center" });
   };
   $("search").oninput = $("system").onchange = listApps;
-  refill.push(() => { $("pinned").checked = config.notice; $("logging").checked = !config.silent; });
+  refill.push(switches, recorders);
+  $("recorder").onchange = (event) => {
+    config.recorder = event.target.value;
+    recorders();
+    $("effects").scrollIntoView({ block: "nearest", behavior: calm.matches ? "auto" : "smooth" });
+    save();
+  };
   $("pinned").onchange = () => { config.notice = $("pinned").checked; save(); };
   $("logging").onchange = () => { config.silent = !$("logging").checked; save(); };
   $("clear-log").onclick = () => ask("清空日志？", "运行日志将被删除，已导出的文件保留", "清空", async () => {
@@ -1141,7 +1200,7 @@ async function start() {
   buildSliders();
   refill.push(denoisers);
   denoisers();
-  if (!windows) [$("pinned").checked, $("logging").checked] = [config.notice, !config.silent];
+  if (!windows) { switches(); recorders(); }
   load();
   await edges;
   document.body.style.visibility = "";
@@ -1153,7 +1212,7 @@ async function start() {
   }, 5000);
   if (windows) await loadDevices();
   if (config.address) await refresh();
-  if (!windows) await loadApps();
+  if (!windows) { await loadApps(); await loadEffects(); }
   if (!now.upload) await next();
   if (now.upload?.active) await follow();
 }

@@ -12,7 +12,7 @@ from . import tr
 from .app import Service, build_app
 from .models import ModelStore
 from .seats import Seats
-from .settings import Secrets, Settings
+from .settings import Secrets, Settings, exclusive
 
 
 def client_limit(text: str) -> int | None:
@@ -41,10 +41,11 @@ def main() -> None:
     for name in ("aiohttp.access", "quic"):
         logging.getLogger(name).setLevel(logging.WARNING)
 
-    settings = Settings(Path(args.data))
+    data = Path(args.data)
     try:
         limit = client_limit(os.environ.get("MAX_CLIENTS", ""))
-        secret = Secrets(settings.dir, os.environ.get("PASSWORD", ""))
+        with exclusive(data):
+            secret = Secrets(data, os.environ.get("PASSWORD", ""))
     except ValueError as exc:
         raise SystemExit(str(exc)) from None
 
@@ -55,6 +56,7 @@ def main() -> None:
         print(secret.reset() if args.reset else secret.password)
         return
 
+    settings = Settings(data)
     context, fingerprint = settings.tls()
     store = ModelStore(Path(args.models))
     service = Service(settings, secret, store, Seats(settings, store, limit, args.fake), fingerprint)

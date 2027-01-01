@@ -5,7 +5,10 @@ use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use cloud_rvc_core::{Client, FRAME};
+use cloud_rvc_core::{Client, FRAME, RATE};
+use serde::{Deserialize, Serialize};
+use sonora::config::{AdaptiveDigital, GainController2};
+use sonora::{AudioProcessing, StreamConfig};
 
 use crate::{control, module_dir};
 
@@ -22,6 +25,19 @@ pub struct State {
     pub active: bool,
     /// 应用重新安装过，规则对它不再有效。
     pub outdated: bool,
+    recorder: Recorder,
+}
+
+/// 录音方式，数值为 MediaRecorder.AudioSource。
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Recorder {
+    /// 通话，由系统消除扬声器的回声。
+    Call = 7,
+    /// 设置中无法识别的值也按普通录音处理。
+    #[default]
+    #[serde(other)]
+    Mic = 1,
 }
 
 pub struct Bridge {
@@ -142,10 +158,15 @@ impl Bridge {
         lock(&self.state).clone()
     }
 
-    /// 启用，并打开或关闭真实麦克风。
-    pub fn listen(&self, on: bool) {
-        lock(&self.state).active = true;
-        let _ = lock(&self.stdin).write_all(if on { b"A" } else { b"I" });
+    /// 启用，并打开真实麦克风；None 为关闭。
+    pub fn listen(&self, recorder: Option<Recorder>) {
+        let mut state = lock(&self.state);
+        (state.active, state.recorder) = (true, recorder.unwrap_or_default());
+        drop(state);
+        let _ = match recorder {
+            Some(recorder) => lock(&self.stdin).write_all(&[b'A', recorder as u8]),
+            None => lock(&self.stdin).write_all(b"I"),
+        };
     }
 
     /// 退出；没有其他进程时，应用恢复真实麦克风。
@@ -166,6 +187,22 @@ impl Bridge {
     }
 }
 
+/// 自动增益。通话录音的音量比普通录音低，部分手机相差 20 dB 以上。
+fn leveler() -> AudioProcessing {
+    let stream = StreamConfig::new(RATE as u32, 1);
+    AudioProcessing::builder()
+        .config(sonora::Config {
+            gain_controller2: Some(GainController2 {
+                adaptive_digital: Some(AdaptiveDigital::default()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .capture_config(stream)
+        .render_config(stream)
+        .build()
+}
+
 fn relay(
     id: u32,
     stdout: impl Read,
@@ -175,6 +212,7 @@ fn relay(
 ) -> std::io::Result<()> {
     let mut stdout = BufReader::with_capacity(4096, stdout);
     let (mut bytes, mut pcm) = ([0u8; FRAME * 2], [0i16; FRAME]);
+    let mut level = None;
     loop {
         let mut kind = [0u8];
         stdout.read_exact(&mut kind)?;
@@ -183,6 +221,16 @@ fn relay(
                 stdout.read_exact(&mut bytes)?;
                 for (sample, b) in pcm.iter_mut().zip(bytes.as_chunks().0) {
                     *sample = i16::from_le_bytes(*b);
+                }
+                if lock(state).recorder == Recorder::Call {
+                    let level = level.get_or_insert_with(leveler);
+                    let quiet = pcm;
+                    // 每次处理 10 ms
+                    for (from, to) in quiet.chunks(FRAME / 2).zip(pcm.chunks_mut(FRAME / 2)) {
+                        let _ = level.process_capture_i16(from, to);
+                    }
+                } else {
+                    level = None;
                 }
                 if let Some(client) = &*lock(source) {
                     client.capture(&pcm);

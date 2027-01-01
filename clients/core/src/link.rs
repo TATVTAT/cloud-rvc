@@ -17,6 +17,8 @@ use crate::{Error, Playout, Server, Settings};
 const QUEUE: usize = 25; // 0.5 秒，超出后丢弃最旧的
 const LEVEL_EVERY: usize = RATE / 20; // 50 ms
 const LEVELS: usize = 100;
+/// 输出超过这么久没有取走声音，视为已停住。
+const STUCK: u64 = RATE as u64 / 2;
 const QUIET_LIMIT: Duration = Duration::from_secs(8); // 服务器每秒发送一次状态
 const GOODBYE: Duration = Duration::from_millis(300);
 const FULL: &str = "人数已满";
@@ -66,6 +68,8 @@ struct Shared {
     /// 服务器处理声音时额外增加的延迟，毫秒。
     lag: AtomicU32,
     captured: AtomicU64,
+    /// 上次取走声音时的采集位置。
+    pulled: AtomicU64,
     /// 上次记录后麦克风的最大音量。
     heard: AtomicI32,
     levels: Mutex<Levels>,
@@ -78,6 +82,23 @@ struct Levels {
     pairs: VecDeque<[i32; 2]>,
     played: usize,
     peak: i32,
+}
+
+impl Levels {
+    fn add(&mut self, pair: [i32; 2]) {
+        if self.pairs.len() >= LEVELS {
+            self.pairs.pop_front();
+        }
+        self.pairs.push_back(pair);
+    }
+}
+
+impl Shared {
+    /// 输出已停住：应用打开了虚拟麦克风，但还没有开始录音。
+    fn stuck(&self) -> bool {
+        let captured = self.captured.load(Ordering::Relaxed);
+        captured.saturating_sub(self.pulled.load(Ordering::Relaxed)) > STUCK
+    }
 }
 
 fn loudest(pcm: &[i16]) -> i32 {
@@ -136,6 +157,11 @@ impl Client {
             .captured
             .fetch_add(FRAME as u64, Ordering::Relaxed);
         self.shared.heard.fetch_max(loudest(pcm), Ordering::Relaxed);
+        // 输出停住时仍显示麦克风的音量
+        if ts % (LEVEL_EVERY as u64) < FRAME as u64 && self.shared.stuck() {
+            let heard = self.shared.heard.swap(0, Ordering::Relaxed);
+            lock(&self.shared.levels).add([heard, 0]);
+        }
         if !self.shared.connected.load(Ordering::Acquire) {
             return;
         }
@@ -151,7 +177,16 @@ impl Client {
 
     /// 取出变声结果，没有时为静音。
     pub fn play(&self, out: &mut [i16]) {
-        lock(&self.shared.playout).pull(out);
+        {
+            let mut playout = lock(&self.shared.playout);
+            // 停住期间积压的声音和到达时间都已过时，继续使用会让延迟偏高
+            if self.shared.stuck() {
+                playout.clear();
+            }
+            let captured = self.shared.captured.load(Ordering::Relaxed);
+            self.shared.pulled.store(captured, Ordering::Relaxed);
+            playout.pull(out);
+        }
         let mut levels = lock(&self.shared.levels);
         levels.peak = levels.peak.max(loudest(out));
         levels.played += out.len();
@@ -161,10 +196,7 @@ impl Client {
                 std::mem::take(&mut levels.peak),
             ];
             levels.played %= LEVEL_EVERY;
-            if levels.pairs.len() >= LEVELS {
-                levels.pairs.pop_front();
-            }
-            levels.pairs.push_back(pair);
+            levels.add(pair);
         }
     }
 
@@ -187,6 +219,7 @@ impl Client {
         let captured = self.shared.captured.load(Ordering::Relaxed);
         s.delay_ms = p
             .position
+            .filter(|_| !self.shared.stuck())
             .map(|at| (captured.saturating_sub(at) * 1000 / RATE as u64) as u32)
             .map(|ms| ms + self.shared.lag.load(Ordering::Relaxed));
         s

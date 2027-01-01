@@ -1,5 +1,6 @@
 """构建安卓模块 dist/cloud-rvc-kernelsu-v版本号.zip，所需工具见 docs/build.md。"""
 
+import json
 import os
 import re
 import subprocess
@@ -76,6 +77,11 @@ def main():
             if licenses.exists():
                 z.write(licenses, licenses.name)
     print(out, out.stat().st_size)
+
+    # 随 Release 发布，供管理器检查更新
+    release = f"https://github.com/TATVTAT/cloud-rvc/releases/download/v{version}"
+    update = {"version": version, "versionCode": code, "zipUrl": f"{release}/{out.name}", "changelog": f"{release}/changelog.md"}
+    (out.parent / "update.json").write_text(json.dumps(update, indent=2) + "\n", "utf-8")
 
 
 if __name__ == "__main__":

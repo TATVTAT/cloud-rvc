@@ -6,7 +6,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use cloud_rvc_core::{english, tr, Server, Snapshot};
+use cloud_rvc_core::{tr, Server, Snapshot};
 use serde_json::{json, Value};
 
 use crate::bridge::{java, lock};
@@ -77,8 +77,7 @@ fn words(view: &View) -> (&'static str, String) {
                 }
                 ("正在变声", parts.join(" · "))
             }
-            _ if english() => ("Loading model", muted()),
-            _ => ("加载模型", muted()),
+            _ => ("正在加载模型", muted()),
         },
         Some(s) if s.fatal.is_some() => (
             if view.holding {
@@ -554,7 +553,7 @@ mod tests {
         let live = converting("ready");
         assert_eq!(words(&live), ("正在变声", "声音 · 270 ms · 音调 +4".into()));
         assert_eq!(summary(&live), "正在变声：声音");
-        assert_eq!(summary(&converting("loading")), "加载模型，已静音");
+        assert_eq!(summary(&converting("loading")), "正在加载模型，已静音");
         let mut lost = converting("ready");
         let snapshot = lost.snapshot.as_mut().unwrap();
         (snapshot.connected, snapshot.message) = (false, "连接超时".into());
