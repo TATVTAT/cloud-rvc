@@ -28,14 +28,12 @@ cloud-rvc 在自备的 NVIDIA 显卡服务器上运行 [RVC](https://github.com/
 | 运行方式 | 网络延迟 | 协议延迟 | 总延迟 |
 |:---:|:---:|:---:|:---:|
 | 本地 RVC | – | – | x ms |
-| cloud-rvc<br>（局域网，QUIC） | 1 ms | 60 ms | x + 61 ms |
-| cloud-rvc<br>（局域网，WebSocket） | 1 ms | 90 ms | x + 91 ms |
-| cloud-rvc<br>（远程，QUIC） | 30 ms | 60 ms | x + 90 ms |
-| cloud-rvc<br>（远程，WebSocket） | 30 ms | 90 ms | x + 120 ms |
+| cloud-rvc QUIC | 50 ms | 60 ms | x + 110 ms |
+| cloud-rvc WebSocket | 50 ms | 100 ms | x + 150 ms |
 
 - 总延迟 = x + 网络延迟 + 协议延迟，不含声卡延迟。
 - x：本地 RVC 的算法延迟与推理时间之和，假设本地与服务端的推理时间相同。
-- 网络延迟：音频在客户端与服务端之间往返的时间，取决于网络线路。
+- 网络延迟：音频在客户端与服务端之间往返的时间，取决于网络线路，表中按 50 ms 计算。
 - 协议延迟：音频打包、编解码、收发和播放缓冲所需的时间，以防止断音的缓冲为主。QUIC 丢包时不等待重传，延迟低于 WebSocket。
 - 以上为默认设置下的最佳值，按无丢包的模拟网络估算，实际延迟因显卡和网络而异。
 - 减小“采样长度”可降低延迟，但会影响音质。
