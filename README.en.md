@@ -28,14 +28,16 @@ cloud-rvc runs [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conver
 | Setup | Network latency | Protocol latency | Total latency |
 |:---:|:---:|:---:|:---:|
 | Local RVC | – | – | x ms |
-| cloud-rvc<br>(LAN, QUIC) | 1 ms | 75 ms | x + 75 ms |
-| cloud-rvc<br>(LAN, WebSocket) | 1 ms | 105 ms | x + 105 ms |
-| cloud-rvc<br>(remote, QUIC) | 30 ms | 115 ms | x + 115 ms |
-| cloud-rvc<br>(remote, WebSocket) | 30 ms | 145 ms | x + 145 ms |
+| cloud-rvc<br>(LAN, QUIC) | 1 ms | 60 ms | x + 61 ms |
+| cloud-rvc<br>(LAN, WebSocket) | 1 ms | 90 ms | x + 91 ms |
+| cloud-rvc<br>(remote, QUIC) | 30 ms | 60 ms | x + 90 ms |
+| cloud-rvc<br>(remote, WebSocket) | 30 ms | 90 ms | x + 120 ms |
 
-- These are best-case figures with default settings, estimated on a simulated network without packet loss and with 20 ms of inference time. Actual latency depends on the GPU and the network.
-- x is the algorithm latency of the official RVC real-time GUI, without inference and sound card latency.
-- Protocol latency covers network, inference and buffering.
+- Total latency = x + network latency + protocol latency, without sound card latency.
+- x: the algorithm latency plus the inference time of local RVC, assuming the same inference time on the server.
+- Network latency: the time audio takes to travel from the client to the server and back. It depends on the connection.
+- Protocol latency: the time taken to pack, encode, send and buffer the audio, mostly the buffer that prevents dropouts. QUIC does not wait for retransmission after packet loss, so its latency is lower than with WebSocket.
+- These are best-case figures with default settings, estimated on a simulated network without packet loss. Actual latency depends on the GPU and the network.
 - A shorter sample length lowers the latency and affects the quality.
 
 ## Noise reduction
@@ -132,7 +134,7 @@ The interface is in Chinese when the system language is Chinese, and in English 
 | Deployment | Install script, Docker | Install script |
 | Server user | – | root or passwordless sudo |
 
-Opening UDP 8443 is recommended. QUIC has lower latency than WebSocket on networks with a long round trip or packet loss.
+Opening UDP 8443 is recommended. QUIC has lower latency than WebSocket, and the gap grows with network latency and packet loss.
 
 ### Windows
 
