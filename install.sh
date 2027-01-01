@@ -32,6 +32,26 @@ die() { printf '\n%s\n' "$(say "错误：$1" "Error: $2")" >&2; exit 1; }
 at_least() { [ "$(printf '%s\n' "$1" "$2" | tr - '~' | sort -V | head -n 1)" = "$(tr - '~' <<< "$2")" ]; }
 free_space() { df -Pk "$LIB" | awk 'NR == 2 { print int($4 / 1048576) }'; }
 
+# 客户端可填写的地址，每行一个：外网地址在前，查不到时省略
+addresses() {
+  local port=$1 inner="" public="" outer="" url
+  read -r inner public < <("$LIB/current/env/bin/python3" -c '
+import ipaddress, socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.connect(("1.1.1.1", 53))  # 仅用于选择网卡，不发送数据
+ip = s.getsockname()[0]
+print(ip, ipaddress.ip_address(ip).is_global)' 2> /dev/null) || true
+  if [ "$public" = True ]; then
+    echo "$inner:$port"
+    return
+  fi
+  for url in https://api.ipify.org https://ip.3322.net; do
+    outer=$(curl -4fsS --noproxy '*' -m 4 "$url" 2> /dev/null | tr -d '[:space:]') || true
+    [[ ! $outer =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || { echo "$outer:$port"; break; }
+  done
+  [ -z "$inner" ] || echo "$inner:$port$(say "（局域网）" " (LAN)")"
+}
+
 check_system() {
   [ "$(id -u)" = 0 ] || die "需要 root 权限，请改用 sudo bash 运行" "Root required, run it with sudo bash"
   [ "$(uname -s) $(uname -m)" = "Linux x86_64" ] || die "仅支持 x86_64 架构的 Linux" "Only x86_64 Linux is supported"
@@ -290,18 +310,36 @@ main() {
     esac
   done
 
-  local port password
+  # AutoDL 的实例没有公网 IP
+  if [ -d /root/autodl-tmp ]; then
+    say "
+安装完成。AutoDL 实例没有公网 IP，请在客户端使用 SSH 登录：
+  地址  粘贴控制台中的登录指令
+  密码  控制台中的登录密码
+
+管理命令见 cloud-rvc help" "
+Installed. AutoDL instances have no public IP. Sign in over SSH in the client:
+  Address   paste the login command from the console
+  Password  the login password from the console
+
+Run cloud-rvc help for the commands"
+    return
+  fi
+
+  local port password address
   port=$("$COMMAND" port)
   password=$("$COMMAND" password)
+  address=$(addresses "$port")
+  address=${address:-$(say "服务器地址" "server address"):$port}
   say "
 安装完成。在客户端填写：
-  地址  服务器地址:$port
+  地址  ${address//$'\n'/$'\n        '}
   密码  $password
 服务器无法开放端口时，请使用 SSH 登录。
 
 管理命令见 cloud-rvc help" "
 Installed. Enter in the client:
-  Address   server address:$port
+  Address   ${address//$'\n'/$'\n            '}
   Password  $password
 If the port cannot be opened, sign in over SSH.
 
