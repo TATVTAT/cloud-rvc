@@ -26,28 +26,33 @@ cloud-rvc runs [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conver
 ## Latency
 
 | Setup | Network latency | Protocol latency | Total latency |
-|---|---|---|---|
+|:---:|:---:|:---:|:---:|
 | Local RVC | – | – | x ms |
-| cloud-rvc<br>(LAN, QUIC) | 1 ms | 75 ms | x + 75 ms |
-| cloud-rvc<br>(LAN, WebSocket) | 1 ms | 105 ms | x + 105 ms |
-| cloud-rvc<br>(remote, QUIC) | 30 ms | 115 ms | x + 115 ms |
-| cloud-rvc<br>(remote, WebSocket) | 30 ms | 145 ms | x + 145 ms |
+| cloud-rvc<br>(LAN, QUIC) | 1 ms | 75 ms | x + 75 ms |
+| cloud-rvc<br>(LAN, WebSocket) | 1 ms | 105 ms | x + 105 ms |
+| cloud-rvc<br>(remote, QUIC) | 30 ms | 115 ms | x + 115 ms |
+| cloud-rvc<br>(remote, WebSocket) | 30 ms | 145 ms | x + 145 ms |
 
-These are best-case figures with default settings, estimated on a simulated network without packet loss and with 20 ms of inference time. Actual latency depends on the GPU and the network. x is the algorithm latency of the official RVC real-time GUI, without inference and sound card latency. Protocol latency covers network, inference and buffering. A shorter sample length lowers the latency and affects the quality.
+- These are best-case figures with default settings, estimated on a simulated network without packet loss and with 20 ms of inference time. Actual latency depends on the GPU and the network.
+- x is the algorithm latency of the official RVC real-time GUI, without inference and sound card latency.
+- Protocol latency covers network, inference and buffering.
+- A shorter sample length lowers the latency and affects the quality.
 
 ## Noise reduction
 
 Input and output noise reduction can each use TorchGate, the algorithm of the official RVC GUI, or [DPDFNet](https://github.com/ceva-ip/DPDFNet). Both run on the server and are off by default.
 
 | Noise reduction | Added latency | Quiet | Fan | Keyboard | Other speaker | Noise in pauses |
-|---|---|---|---|---|---|---|
+|:---:|:---:|:---:|:---:|:---:|:---:|:---:|
 | Off | – | 95 | 48 | 67 | 66 | -18 dB |
 | Input TorchGate | about 50 ms | 84 | 56 | 60 | 64 | -28 dB |
 | Input DPDFNet | about 90 ms | 84 | 76 | 80 | 69 | -68 dB |
 | Output TorchGate | about 10 ms | 92 | 49 | 67 | 66 | -19 dB |
 | Output DPDFNet | about 80 ms | 89 | 47 | 64 | 66 | -30 dB |
 
-The four middle columns show how closely the content of the converted voice matches the result without noise, out of 100. Noise in pauses was measured with the fan, lower is quieter. The noise was mixed into the recordings afterwards.
+- The four middle columns show how closely the content of the converted voice matches the result without noise, out of 100.
+- Noise in pauses was measured with the fan, lower is quieter.
+- The noise was mixed into the recordings afterwards.
 
 Use DPDFNet for input noise reduction with fan or keyboard noise. Output noise reduction only lowers the noise in pauses and does not improve clarity. DPDFNet weakens breathy voices and whispers, so leave it off in a quiet room.
 
@@ -103,7 +108,7 @@ docker compose down -v --rmi all
 ### Configuration
 
 | | Install script | Docker |
-|---|---|---|
+|:---:|:---:|:---:|
 | File | `/etc/cloud-rvc.conf` | `docker-compose.yml` |
 | Apply changes | `cloud-rvc restart` | `docker compose up -d` |
 | Models | `/var/lib/cloud-rvc/models` | `models` |
@@ -119,7 +124,7 @@ The interface is in Chinese when the system language is Chinese, and in English 
 ### Sign-in
 
 | | Password | SSH |
-|---|---|---|
+|:---:|:---:|:---:|
 | Credentials | Server address, server password | SSH address, port, username, password |
 | Required port | TCP 8443 | – |
 | Optional port | UDP 8443 for QUIC | UDP 8443 for QUIC |
@@ -151,7 +156,7 @@ A KernelSU / APatch module for arm64 devices with Android 13 or later. Zygisk an
 Devices with basic functions tested:
 
 | Device | Model | System | Android version |
-|---|---|---|---|
+|:---:|:---:|:---:|:---:|
 | Redmi K40S | 22021211RC | HyperOS 1.0 | 14 |
 | OnePlus Ace 7 Pro | PMS110 | ColorOS 17 | 17 |
 
