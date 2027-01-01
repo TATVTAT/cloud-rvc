@@ -25,13 +25,15 @@ cloud-rvc runs [RVC](https://github.com/RVC-Project/Retrieval-based-Voice-Conver
 
 ## Latency
 
-| Setup | Network round trip | Total latency |
-|---|---|---|
-| Official RVC real-time GUI (local) | – | about 310 ms |
-| cloud-rvc (LAN) | 1 ms | about 400 ms |
-| cloud-rvc (30 ms network) | 30 ms | about 435 ms |
+| Setup | Network latency | Protocol latency | Total latency |
+|---|---|---|---|
+| Local RVC | – | – | x ms |
+| cloud-rvc<br>(LAN, QUIC) | 1 ms | 75 ms | x + 75 ms |
+| cloud-rvc<br>(LAN, WebSocket) | 1 ms | 105 ms | x + 105 ms |
+| cloud-rvc<br>(remote, QUIC) | 30 ms | 115 ms | x + 115 ms |
+| cloud-rvc<br>(remote, WebSocket) | 30 ms | 145 ms | x + 145 ms |
 
-Measured with default settings, without sound card latency. The official figure is calculated from its algorithm latency formula and excludes inference time. The cloud-rvc figures were measured on an NVIDIA L4, with the 30 ms network simulated. A shorter sample length lowers the latency and affects the quality.
+These are best-case figures with default settings, estimated on a simulated network without packet loss and with 20 ms of inference time. Actual latency depends on the GPU and the network. x is the algorithm latency of the official RVC real-time GUI, without inference and sound card latency. Protocol latency covers network, inference and buffering. A shorter sample length lowers the latency and affects the quality.
 
 ## Noise reduction
 
